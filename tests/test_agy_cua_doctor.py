@@ -142,6 +142,16 @@ class DoctorTest(unittest.TestCase):
                 else:
                     self.assertIn("open -n -g -a CuaDriver --args serve", result.stdout)
 
+    def test_mac_nonzero_permission_status_is_not_granted(self):
+        result = self.run_doctor(
+            "Darwin",
+            json.dumps({"accessibility": True, "screen_recording": True}),
+            driver_exit=1,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Accessibility and Screen Recording granted", result.stdout)
+        self.assertIn("permissions not confirmed", result.stdout)
+
     def test_linux_failed_or_unknown_status_does_not_report_healthy_fields(self):
         for reply, code in (({"x11": True, "atspi": True}, 1),
                             ({"status": "unknown", "x11": True}, 0),

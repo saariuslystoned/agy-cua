@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -96,14 +97,13 @@ def solve(session, thread, task_prompt, app, metrics, timeout_s=240, prebound=Fa
 
 
 def cleanup(proc):
+    """Stop the fixture this task launched, including descendants in its own session."""
     if proc is None:
         return
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()  # Only the fixture this task launched.
-        proc.wait(timeout=5)
+    mod = sys.modules.get("native_benchmark_authority")
+    if mod is None:
+        mod = load_harness()
+    mod.reap_subprocess(proc)
 
 
 def main():
