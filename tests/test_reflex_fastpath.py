@@ -208,6 +208,31 @@ class TestReflexTier0DropIn(unittest.TestCase):
         JEV.JevMcpServer._record_trace(srv, {"schema": "agy_cua.jev_step_v1", "route": "reflex-local", "action_dispatched": True, "uncertain_side_effect": True})
         self.assertTrue(reflex_fp.DEFAULT_BREAKER.tripped)
 
+    def test_collect_mode_is_passive_and_logs_teacher_label(self):
+        def _no_http(req, timeout_s):
+            raise AssertionError("collect mode must not call the scorer")
+
+        with tempfile.TemporaryDirectory() as home:
+            jev_post, jev_calls = _fake_jev_http_post("c_send")
+            cands = [{"id": "c_send", "description": "Send"}, {"id": "c_draft", "description": "Save draft"}]
+            res = JEV.evaluate_jev_choice(
+                _validated_req(goal="Send the reply", cands=cands), _fake_route(), JEV.SessionAccounting(max_calls=10),
+                http_post=jev_post, reflex_http_post=_no_http,
+                reflex_env={"AGY_CUA_REFLEX": "collect", "HOME": home},
+            )
+            # Unchanged stock decision: Jev answers, no Reflex-side refusal.
+            self.assertEqual(len(jev_calls), 1)
+            self.assertEqual(res["kind"], "selected")
+            self.assertEqual(res["selected_id"], "c_send")
+            self.assertEqual(res["reflex"]["reason"], "collect_mode")
+            log = Path(home) / ".local/state/agy-cua/reflex/escalation_dpo.jsonl"
+            self.assertEqual(stat.S_IMODE(os.stat(log).st_mode), 0o600)
+            rec = json.loads(log.read_text().strip())
+            self.assertEqual(rec["teacher_chosen_id"], "c_send")
+            self.assertEqual(rec["escalation_reason"], "collect_mode")
+            self.assertIsNone(rec["dpo_pair"])
+        self.assertFalse(reflex_fp.resolve_reflex_config({"AGY_CUA_REFLEX": "collect", "AGY_CUA_REFLEX_DISABLED": "1"})["enabled"])
+
     def test_tier0_telemetry_block_and_0600_log(self):
         reflex_post, _ = _confident_reflex(0.97)
         jev_post, jev_calls = _fake_jev_http_post("c_storage")

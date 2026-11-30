@@ -2,6 +2,9 @@
 
 Opt-in (one line): set AGY_CUA_REFLEX=1 in the agy-cua-jev server env. Unset means
 stock agy-cua behavior with zero Reflex traffic. AGY_CUA_REFLEX_DISABLED=1 always wins.
+AGY_CUA_REFLEX=collect is passive collection: no scorer call, no local execution, no
+extra refusals; every step goes to Jev unchanged and Jev's choice is logged locally
+(0600) as a training label.
 
 Provides:
   - Loopback-only POST /decide (default http://127.0.0.1:44891)
@@ -406,7 +409,9 @@ def log_reflex_telemetry(log_path: str | Path, block: Mapping[str, Any], *, surf
 def resolve_reflex_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     e = env if env is not None else os.environ
     disabled = (e.get("AGY_CUA_REFLEX_DISABLED") or "").strip() == "1"
-    opted_in = (e.get("AGY_CUA_REFLEX") or "").strip().lower() in ("1", "true", "on")
+    mode_raw = (e.get("AGY_CUA_REFLEX") or "").strip().lower()
+    collect = mode_raw == "collect"
+    opted_in = collect or mode_raw in ("1", "true", "on")
     endpoint = (e.get("AGY_CUA_REFLEX_ENDPOINT") or DEFAULT_REFLEX_ENDPOINT).strip().rstrip("/")
     token = (e.get("AGY_CUA_REFLEX_TOKEN") or e.get("REFLEX_LOOPBACK_TOKEN") or "").strip()
     esc_raw = (e.get("AGY_CUA_REFLEX_ESCALATION_MODE") or "jev").strip().lower()
@@ -425,11 +430,14 @@ def resolve_reflex_config(env: Mapping[str, str] | None = None) -> dict[str, Any
     except ValueError:
         timeout_ms = DEFAULT_TIMEOUT_MS
     dpo_log = (e.get("AGY_CUA_REFLEX_DPO_LOG") or "").strip() or None
+    if collect and not dpo_log:
+        dpo_log = str(Path(e.get("HOME") or Path.home()) / ".local/state/agy-cua/reflex/escalation_dpo.jsonl")
     fmt_raw = (e.get("AGY_CUA_REFLEX_INPUT_FORMAT") or "nodes_text").strip().lower()
     input_format = fmt_raw if fmt_raw in INPUT_FORMATS else "nodes_text"
     return {
         "enabled": opted_in and not disabled,
         "disabled": disabled,
+        "collect": collect and not disabled,
         "endpoint": endpoint,
         "token": token,
         "escalation_mode": escalation_mode,
@@ -484,6 +492,22 @@ def try_reflex_fastpath(
     goal = str(validated.get("goal") or "")
     elements = list(validated.get("elements") or [])
     toc_hash = compute_toc_hash(surface, snapshot_id, exec_cands)
+    if cfg["collect"]:
+        # Passive collection: hand every step to the teacher unchanged; the caller logs its label.
+        return {
+            "outcome": "escalate",
+            "reason": "collect_mode",
+            "collect": True,
+            "surface": surface,
+            "toc_hash": toc_hash,
+            "exec_cands": exec_cands,
+            "local_top1_idx": None,
+            "local_confidence": None,
+            "provider_ms": 0.0,
+            "requested_model": DEFAULT_REFLEX_MODEL,
+            "returned_model": "none",
+            "dpo_log": cfg["dpo_log"],
+        }
 
     input_format = cfg["input_format"]
     decide_nodes = [
