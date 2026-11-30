@@ -1,7 +1,7 @@
 # Native Codex benchmark verification — 2026-10-15
 
 Repo: `saariuslystoned/agy-cua`. Branch: `codex/issue-12-native-measurements`.
-Worktree: `/Users/bobbybones/Developer/side-quests/agy-cua-worktrees/issue-12-native-measurements`.
+Worktree: `~/Developer/side-quests/agy-cua-worktrees/issue-12-native-measurements`.
 Base: `88aa641ef66c4472f53454feb6165be2fb992ea5` (merged PR #14).
 
 Authority: [measurement JSON](codex-native-20261015-measurements.json).
