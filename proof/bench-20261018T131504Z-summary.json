@@ -2,7 +2,7 @@
   "timestamp_utc": "20261018T131504Z",
   "run_status": "completed",
   "error": null,
-  "resumed_from": "/Users/bobbybones/Developer/repos/saariuslystoned/agy-cua/.worktrees/issue-19-obs-recovery-benchmarks/runs/bench-20261018T123501Z/summary.json",
+  "resumed_from": "~/Developer/repos/saariuslystoned/agy-cua/.worktrees/issue-19-obs-recovery-benchmarks/runs/bench-20261018T123501Z/summary.json",
   "model": [
     "gemini-4-argon",
     "gemini-3.8-flash"

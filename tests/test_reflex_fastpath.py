@@ -347,7 +347,7 @@ class TestAgyCuaReflexFastPath(unittest.TestCase):
             dpo_path = Path(tmp) / "esc" / "dpo.jsonl"
             jev_post, jev_calls = _fake_jev_http_post("c_cancel")
             res = JEV.evaluate_jev_choice(
-                _validated_req(goal="Open /Users/bobbybones/file Bearer secret123456 user@example.com"),
+                _validated_req(goal="Open /Users/someone/file Bearer secret123456 user@example.com"),
                 _fake_route(),
                 JEV.SessionAccounting(max_calls=10),
                 http_post=jev_post,
