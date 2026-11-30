@@ -4496,6 +4496,55 @@ def run_arm_agent_desktop_jev(
             raise rt_jev
 
 
+def reap_subprocess(proc: subprocess.Popen, *, grace_s: float = 2.0) -> None:
+    """Stop a child this benchmark launched.
+
+    SIGTERM, then SIGKILL. If the child is its own session leader, signal that
+    process group so descendants die with it. A child that shares the caller's
+    group is signaled alone, so this never kills the benchmark itself.
+    """
+    if proc is None:
+        return
+    pid = proc.pid
+    # Capture leadership while the pid is alive. A descendant that ignores
+    # SIGTERM must still be killed after the leader itself has exited.
+    group = False
+    if proc.poll() is None and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and hasattr(os, "killpg") and hasattr(os, "getpgid"):
+        try:
+            group = os.getpgid(pid) == pid
+        except (ProcessLookupError, PermissionError, OSError):
+            group = False
+
+    def _signal(sig: int) -> None:
+        if group and isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    if proc.poll() is None:
+        _signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        try:
+            proc.wait(timeout=0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    if group or proc.poll() is None:
+        _signal(signal.SIGKILL)
+        try:
+            proc.wait(timeout=grace_s)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
 def launch_target_for_task(
     task: TaskSpec,
     driver: jev_mod.DriverClient,
@@ -4522,24 +4571,52 @@ def launch_target_for_task(
     cmd = [str(bin_path), "--mode", str(task.fixture_mode), "--state-file", str(state_file), *task.fixture_args]
     if portal_url:
         cmd.extend(["--login-url", portal_url])
-    proc = subprocess.Popen(cmd)
-    for _ in range(30):
-        if state_file.exists():
-            break
-        time.sleep(0.05)
-    time.sleep(0.25)
-    wres = driver.call_tool("list_windows", {"pid": proc.pid})
-    windows = (wres.get("structuredContent") or {}).get("windows") or []
-    if not windows:
-        proc.terminate()
-        raise RuntimeError(f"Fixture {task.fixture_mode} (pid={proc.pid}) opened no windows")
-    wid = int(windows[0]["window_id"])
-    return int(proc.pid), wid, proc, state_file, FIXTURE_BUNDLE_ID
+    proc = subprocess.Popen(cmd, start_new_session=True)
+    try:
+        ready = False
+        for _ in range(30):
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"Fixture {task.fixture_mode} (pid={proc.pid}) exited before publishing state"
+                )
+            if state_file.exists():
+                ready = True
+                break
+            time.sleep(0.05)
+        if not ready:
+            raise RuntimeError(
+                f"Fixture {task.fixture_mode} (pid={proc.pid}) did not publish a state file"
+            )
+        time.sleep(0.25)
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"Fixture {task.fixture_mode} (pid={proc.pid}) exited before opening a window"
+            )
+        wres = driver.call_tool("list_windows", {"pid": proc.pid})
+        windows = (wres.get("structuredContent") or {}).get("windows") or []
+        if not windows:
+            raise RuntimeError(f"Fixture {task.fixture_mode} (pid={proc.pid}) opened no windows")
+        wid = int(windows[0]["window_id"])
+        return int(proc.pid), wid, proc, state_file, FIXTURE_BUNDLE_ID
+    except BaseException:
+        reap_subprocess(proc)
+        raise
 
 
 def write_benchmark_summary(out_dir: Path, payload: dict[str, Any]) -> None:
-    """Shared checkpoint serialization for baseline and native Codex runners."""
-    (out_dir / "summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    """Publish summary.json by replace so a crashed write cannot tear the prior checkpoint."""
+    target = out_dir / "summary.json"
+    data = json.dumps(payload, indent=2)
+    tmp = out_dir / f".summary-{os.getpid()}.json.tmp"
+    try:
+        tmp.write_text(data, encoding="utf-8")
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def parse_model_schedule(model_arg: str, thinking_level_arg: str | None, models_spec: str | None) -> list[tuple[str, str | None]]:
@@ -4648,14 +4725,16 @@ def restore_resume_state(
                     visited_disk.add(a)
                     try:
                         disk_summary = json.loads(a.read_text(encoding="utf-8"))
-                        disk_raw = str(disk_summary.get("resumed_from") or "")
-                        ancestors_by_path[a] = {
-                            Path(p.strip()).expanduser().resolve()
-                            for p in disk_raw.split(",")
-                            if p.strip()
-                        } - {a}
-                    except Exception:
-                        pass
+                    except (OSError, UnicodeError, ValueError) as exc:
+                        raise RuntimeError("corrupt_resume_ancestor") from exc
+                    if not isinstance(disk_summary, dict):
+                        raise RuntimeError("corrupt_resume_ancestor")
+                    disk_raw = str(disk_summary.get("resumed_from") or "")
+                    ancestors_by_path[a] = {
+                        Path(p.strip()).expanduser().resolve()
+                        for p in disk_raw.split(",")
+                        if p.strip()
+                    } - {a}
                 if a in ancestors_by_path:
                     expanded |= ancestors_by_path[a]
             expanded.discard(rp)
@@ -5063,11 +5142,7 @@ def main() -> int:
                             if portal is not None:
                                 portal.close()
                             if proc is not None:
-                                proc.terminate()
-                                try:
-                                    proc.wait(timeout=2.0)
-                                except Exception:
-                                    proc.kill()
+                                reap_subprocess(proc)
     finally:
         harness_driver.close()
 

@@ -9,19 +9,66 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
+import signal
 import subprocess
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+# One app-server frame. Metadata replies are small; this only stops a runaway line.
+MAX_FRAME_CHARS = 1024 * 1024
+
+
+def _signal_owned_process(proc: subprocess.Popen, sig: int, *, group: bool | None = None) -> None:
+    """Signal this probe's child. A known session leader's group is signaled too."""
+    pid = proc.pid
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return
+    if group is None:
+        group = False
+        if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+            try:
+                group = os.getpgid(pid) == pid
+            except (ProcessLookupError, PermissionError, OSError):
+                group = False
+    if group:
+        try:
+            os.killpg(pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.send_signal(sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _process_group_leader(proc: subprocess.Popen) -> bool:
+    pid = proc.pid
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if not hasattr(os, "killpg") or not hasattr(os, "getpgid"):
+        return False
+    try:
+        return os.getpgid(pid) == pid
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
 
 class Probe:
-    def __init__(self) -> None:
+    def __init__(self, *, grace: float = 0.5) -> None:
+        self.grace = grace
+        self._closed = False
         self.process = subprocess.Popen(
-            ["codex", "app-server"], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            ["codex", "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
         )
         self.messages: queue.Queue = queue.Queue()
         self.next_id = 0
@@ -30,10 +77,26 @@ class Probe:
 
     def _read(self) -> None:
         try:
-            for line in self.process.stdout:
-                self.messages.put(json.loads(line))
-        except (ValueError, OSError):
-            pass
+            while True:
+                line = self.process.stdout.readline(MAX_FRAME_CHARS)
+                if line == "":
+                    return
+                if len(line) >= MAX_FRAME_CHARS and not line.endswith("\n"):
+                    self.messages.put(ValueError("app_server_protocol_error"))
+                    return
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    # A bad frame desynchronizes the stream. Do not report a clean close,
+                    # and do not keep the payload (it may contain UI text).
+                    self.messages.put(ValueError("app_server_protocol_error"))
+                    return
+                if not isinstance(message, dict):
+                    self.messages.put(ValueError("app_server_protocol_error"))
+                    return
+                self.messages.put(message)
+        except OSError as exc:
+            self.messages.put(exc)
         finally:
             self.messages.put(None)
 
@@ -41,18 +104,33 @@ class Probe:
         self.process.stdin.write(json.dumps(message) + "\n")
         self.process.stdin.flush()
 
+    def _take(
+        self,
+        timeout: float,
+        *,
+        timeout_code: str = "app_server_timeout",
+        closed_code: str = "app_server_closed",
+        protocol_code: str = "app_server_protocol_error",
+    ) -> dict:
+        try:
+            message = self.messages.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise TimeoutError(timeout_code) from exc
+        if isinstance(message, BaseException):
+            raise RuntimeError(protocol_code) from message
+        if message is None:
+            raise RuntimeError(closed_code)
+        if not isinstance(message, dict):
+            raise RuntimeError(protocol_code)
+        return message
+
     def call(self, method: str, params: dict, timeout: float = 25) -> dict:
         self.next_id += 1
         request_id = self.next_id
         self.send({"id": request_id, "method": method, "params": params})
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            try:
-                message = self.messages.get(timeout=max(0.001, deadline - time.monotonic()))
-            except queue.Empty as exc:
-                raise TimeoutError("app_server_timeout") from exc
-            if message is None:
-                raise RuntimeError("app_server_closed")
+            message = self._take(max(0.001, deadline - time.monotonic()))
             if "id" in message and "method" in message:
                 # Never synthesize approval or implement the desktop attestation host.
                 raise RuntimeError("host_request_requires_human_or_supported_client")
@@ -63,13 +141,38 @@ class Probe:
         raise TimeoutError("app_server_timeout")
 
     def close(self) -> None:
-        self.process.terminate()
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()  # Only this probe's direct child.
-            self.process.wait(timeout=5)
-        self.reader.join(timeout=1)
+        if self._closed:
+            return
+        self._closed = True
+        proc = self.process
+        # Capture leadership before the leader exits; killpg(pgid) still reaches
+        # descendants that ignored SIGTERM after the leader itself is gone.
+        leader = _process_group_leader(proc) if proc.poll() is None else False
+        if proc.poll() is None:
+            _signal_owned_process(proc, signal.SIGTERM, group=leader)
+            try:
+                proc.wait(timeout=self.grace)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            try:
+                proc.wait(timeout=0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        if leader or proc.poll() is None:
+            _signal_owned_process(proc, signal.SIGKILL, group=leader)
+            try:
+                proc.wait(timeout=self.grace)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if self.reader.is_alive() and threading.current_thread() is not self.reader:
+            self.reader.join(timeout=self.grace)
 
 
 def run() -> dict:
