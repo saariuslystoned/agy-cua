@@ -28,6 +28,16 @@ baseline that labels every answer `reference_not_model`):
 python3 scripts/reflex_reference_server.py --port 44891
 ```
 
+### Passive collection mode
+
+`AGY_CUA_REFLEX=collect` changes nothing about how steps run: no scorer is
+called, nothing runs locally, and no extra refusals are added. Every step goes
+to Jev exactly as in stock agy-cua, and Jev's choice is appended to a local
+`0600` log (`reflex.escalation_dpo.v1`, default
+`~/.local/state/agy-cua/reflex/escalation_dpo.jsonl`) as a training label.
+Emails, home paths, tokens and inline images are scrubbed; other UI text is
+kept. Nothing is uploaded.
+
 ## What happens on every `jev_step` / `jev_browser_step`
 
 ```text
@@ -137,7 +147,7 @@ and which scorer answered.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `AGY_CUA_REFLEX` | unset | `1` turns the fast path on |
+| `AGY_CUA_REFLEX` | unset | `1` turns the fast path on; `collect` = passive label logging only |
 | `AGY_CUA_REFLEX_DISABLED` | unset | `1` forces it off (wins over everything) |
 | `AGY_CUA_REFLEX_ENDPOINT` | `http://127.0.0.1:44891` | Loopback scorer |
 | `AGY_CUA_REFLEX_TOKEN` | unset | Optional bearer token for the scorer |
