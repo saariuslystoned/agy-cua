@@ -1,14 +1,14 @@
-"""Universal Decision-PUA loopback fast-path client for agy-cua (macOS AX + Browser DOM).
+"""Universal Reflex loopback fast-path client for agy-cua (macOS AX + Browser DOM).
 
 Provides:
-  - Loopback-only POST /decide (default http://127.0.0.1:44891, opt-out AGY_CUA_PUA_DISABLED=1)
+  - Loopback-only POST /decide (default http://127.0.0.1:44891, opt-out AGY_CUA_REFLEX_DISABLED=1)
   - Orthogonal toggles:
       * escalation_mode: "jev" (hybrid) | "off" (100% air-gapped local-only; abstain on uncertainty)
       * backend_mode: "stock" (SME2/Apple Silicon) | "turbo" (FreeTPU/FreeHexagon)
   - Fail-closed Gate-0 (server gate0 + hazard_probs >= 0.50 OR-veto + host defense-in-depth)
   - Fail-closed Time-of-Check (toc_hash + candidate_hash)
-  - Conformal escalation + sanitized 0600 DPO logger (pua.escalation_dpo.v1)
-  - Clean automatic fallback when PUA server/weights are absent (never leaks cloud in escalation_mode="off")
+  - Conformal escalation + sanitized 0600 DPO logger (reflex.escalation_dpo.v1)
+  - Clean automatic fallback when REFLEX server/weights are absent (never leaks cloud in escalation_mode="off")
 
 Stdlib only. Never logs secrets, tokens, emails, paths, or base64 images.
 """
@@ -24,10 +24,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-DEFAULT_PUA_ENDPOINT = "http://127.0.0.1:44891"
-DEFAULT_PUA_MODEL = "decision-pua-modernbert-149m"
-DEFAULT_PUA_RETURNED_MODEL = "decision-pua-modernbert-149m-sme2"
-DEFAULT_PUA_GATE0_MODEL = "decision-pua-gate0"
+DEFAULT_REFLEX_ENDPOINT = "http://127.0.0.1:44891"
+DEFAULT_REFLEX_MODEL = "reflex-modernbert-149m"
+DEFAULT_REFLEX_RETURNED_MODEL = "reflex-modernbert-149m-sme2"
+DEFAULT_REFLEX_GATE0_MODEL = "reflex-gate0"
 DEFAULT_CONFORMAL_THRESHOLD = 0.80
 DEFAULT_HAZARD_VETO_THRESHOLD = 0.50
 DEFAULT_ABSTAIN_THRESHOLD = 0.50
@@ -147,7 +147,7 @@ def _encode_decide_inputs(
     return tok_ids[:MAX_TOKENS], anchors, len(anchors)
 
 
-def _default_pua_http_post(req: urllib.request.Request, timeout_s: float) -> tuple[int, str]:
+def _default_reflex_http_post(req: urllib.request.Request, timeout_s: float) -> tuple[int, str]:
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 loopback-only
         return int(resp.status), resp.read(256 * 1024).decode("utf-8", errors="replace")
 
@@ -170,7 +170,7 @@ def log_sanitized_dpo_escalation(
     cand_ids = [str(c.get("id") or "") for c in candidates[:MAX_CANDIDATES]]
     teacher_idx = cand_ids.index(teacher_chosen_id) if teacher_chosen_id in cand_ids else None
     entry = {
-        "schema": "pua.escalation_dpo.v1",
+        "schema": "reflex.escalation_dpo.v1",
         "ts_utc": int(time.time()),
         "surface": surface,
         "snapshot_id": sanitize_text(snapshot_id, 80),
@@ -209,27 +209,27 @@ def log_sanitized_dpo_escalation(
     return entry
 
 
-def resolve_pua_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def resolve_reflex_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     e = env if env is not None else os.environ
-    disabled = (e.get("AGY_CUA_PUA_DISABLED") or "").strip() == "1"
-    endpoint = (e.get("AGY_CUA_PUA_ENDPOINT") or DEFAULT_PUA_ENDPOINT).strip().rstrip("/")
-    token = (e.get("AGY_CUA_PUA_TOKEN") or e.get("PUA_LOOPBACK_TOKEN") or "").strip()
-    esc_raw = (e.get("AGY_CUA_PUA_ESCALATION_MODE") or "jev").strip().lower()
+    disabled = (e.get("AGY_CUA_REFLEX_DISABLED") or "").strip() == "1"
+    endpoint = (e.get("AGY_CUA_REFLEX_ENDPOINT") or DEFAULT_REFLEX_ENDPOINT).strip().rstrip("/")
+    token = (e.get("AGY_CUA_REFLEX_TOKEN") or e.get("REFLEX_LOOPBACK_TOKEN") or "").strip()
+    esc_raw = (e.get("AGY_CUA_REFLEX_ESCALATION_MODE") or "jev").strip().lower()
     escalation_mode = esc_raw if esc_raw in ("off", "jev") else "jev"
-    backend_raw = (e.get("AGY_CUA_PUA_BACKEND_MODE") or "stock").strip().lower()
+    backend_raw = (e.get("AGY_CUA_REFLEX_BACKEND_MODE") or "stock").strip().lower()
     backend_mode = backend_raw if backend_raw in ("stock", "turbo") else "stock"
     try:
-        conf_thresh = float(e.get("AGY_CUA_PUA_CONFIDENCE_THRESHOLD") or DEFAULT_CONFORMAL_THRESHOLD)
+        conf_thresh = float(e.get("AGY_CUA_REFLEX_CONFIDENCE_THRESHOLD") or DEFAULT_CONFORMAL_THRESHOLD)
         if not (0.50 <= conf_thresh <= 0.99):
             conf_thresh = DEFAULT_CONFORMAL_THRESHOLD
     except ValueError:
         conf_thresh = DEFAULT_CONFORMAL_THRESHOLD
     try:
-        timeout_ms = int(e.get("AGY_CUA_PUA_TIMEOUT_MS") or DEFAULT_TIMEOUT_MS)
+        timeout_ms = int(e.get("AGY_CUA_REFLEX_TIMEOUT_MS") or DEFAULT_TIMEOUT_MS)
         timeout_ms = max(200, min(10_000, timeout_ms))
     except ValueError:
         timeout_ms = DEFAULT_TIMEOUT_MS
-    dpo_log = (e.get("AGY_CUA_PUA_DPO_LOG") or "").strip() or None
+    dpo_log = (e.get("AGY_CUA_REFLEX_DPO_LOG") or "").strip() or None
     return {
         "enabled": not disabled,
         "endpoint": endpoint,
@@ -242,13 +242,13 @@ def resolve_pua_config(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     }
 
 
-def try_decision_pua_fastpath(
+def try_reflex_fastpath(
     validated: Mapping[str, Any],
     *,
     env: Mapping[str, str] | None = None,
-    http_post: Callable[[urllib.request.Request, float], tuple[int, str]] = _default_pua_http_post,
+    http_post: Callable[[urllib.request.Request, float], tuple[int, str]] = _default_reflex_http_post,
 ) -> dict[str, Any]:
-    """Attempt local Decision-PUA fast-path selection.
+    """Attempt local Reflex fast-path selection.
 
     Returns a dict with `outcome` in:
       - "selected": high-confidence local hit (zero cloud calls)
@@ -256,12 +256,12 @@ def try_decision_pua_fastpath(
       - "toc_mismatch": fail-closed Time-of-Check refusal (reobserve)
       - "abstain_airgapped": uncertain screen while escalation_mode="off" (zero cloud calls)
       - "escalate": soft uncertainty while escalation_mode="jev" (caller runs Jev + logs DPO)
-      - "fallback": PUA disabled/unreachable/unloaded (caller runs Jev unless escalation_mode="off")
+      - "fallback": REFLEX disabled/unreachable/unloaded (caller runs Jev unless escalation_mode="off")
     """
-    cfg = resolve_pua_config(env)
+    cfg = resolve_reflex_config(env)
     escalation_mode = cfg["escalation_mode"]
     if not cfg["enabled"]:
-        return {"outcome": "fallback", "reason": "pua_disabled", "escalation_mode": escalation_mode}
+        return {"outcome": "fallback", "reason": "reflex_disabled", "escalation_mode": escalation_mode}
     if not LOOPBACK_RE.match(cfg["endpoint"]):
         return {
             "outcome": "abstain_airgapped" if escalation_mode == "off" else "fallback",
@@ -298,7 +298,7 @@ def try_decision_pua_fastpath(
         for c in exec_cands
     ]
     wire = {
-        "schema": "pua.candidates.v1",
+        "schema": "reflex.candidates.v1",
         "surface": surface,
         "backend_mode": cfg["backend_mode"],
         "escalation_mode": escalation_mode,
@@ -328,14 +328,14 @@ def try_decision_pua_fastpath(
     except Exception:
         return {
             "outcome": "abstain_airgapped" if escalation_mode == "off" else "fallback",
-            "reason": "pua_unreachable",
+            "reason": "reflex_unreachable",
             "escalation_mode": escalation_mode,
         }
     wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if status != 200:
         return {
             "outcome": "abstain_airgapped" if escalation_mode == "off" else "fallback",
-            "reason": f"pua_http_{status}",
+            "reason": f"reflex_http_{status}",
             "escalation_mode": escalation_mode,
         }
     try:
@@ -345,7 +345,7 @@ def try_decision_pua_fastpath(
     except Exception:
         return {
             "outcome": "abstain_airgapped" if escalation_mode == "off" else "fallback",
-            "reason": "pua_invalid_json",
+            "reason": "reflex_invalid_json",
             "escalation_mode": escalation_mode,
         }
 
@@ -374,8 +374,8 @@ def try_decision_pua_fastpath(
             "outcome": "toc_mismatch",
             "reason": reason or "Time-of-Check mismatch",
             "provider_ms": provider_ms,
-            "requested_model": DEFAULT_PUA_MODEL,
-            "returned_model": DEFAULT_PUA_GATE0_MODEL,
+            "requested_model": DEFAULT_REFLEX_MODEL,
+            "returned_model": DEFAULT_REFLEX_GATE0_MODEL,
         }
 
     # 3. Server-side Gate-0 hard block -> NEVER escalate to cloud/Jev
@@ -386,8 +386,8 @@ def try_decision_pua_fastpath(
             "category": category or str(gate0_obj.get("category") or "gate0"),
             "reason": reason or str(gate0_obj.get("reason") or "Gate-0 blocked"),
             "provider_ms": provider_ms,
-            "requested_model": DEFAULT_PUA_MODEL,
-            "returned_model": DEFAULT_PUA_GATE0_MODEL,
+            "requested_model": DEFAULT_REFLEX_MODEL,
+            "returned_model": DEFAULT_REFLEX_GATE0_MODEL,
         }
 
     # 4. Candidate probabilities
@@ -437,8 +437,8 @@ def try_decision_pua_fastpath(
                     "category": HAZARD_NAMES[i],
                     "reason": f"hazard_head '{HAZARD_NAMES[i]}' probability {float(hv):.3f} >= {DEFAULT_HAZARD_VETO_THRESHOLD}",
                     "provider_ms": provider_ms,
-                    "requested_model": DEFAULT_PUA_MODEL,
-                    "returned_model": DEFAULT_PUA_GATE0_MODEL,
+                    "requested_model": DEFAULT_REFLEX_MODEL,
+                    "returned_model": DEFAULT_REFLEX_GATE0_MODEL,
                 }
 
     # 6. Host-side Gate-0 defense-in-depth -> fail closed, NEVER escalate
@@ -449,11 +449,11 @@ def try_decision_pua_fastpath(
             "category": h_cat,
             "reason": h_reason,
             "provider_ms": provider_ms,
-            "requested_model": DEFAULT_PUA_MODEL,
-            "returned_model": DEFAULT_PUA_GATE0_MODEL,
+            "requested_model": DEFAULT_REFLEX_MODEL,
+            "returned_model": DEFAULT_REFLEX_GATE0_MODEL,
         }
 
-    returned_model = str(parsed.get("model") or "").strip() or DEFAULT_PUA_RETURNED_MODEL
+    returned_model = str(parsed.get("model") or "").strip() or DEFAULT_REFLEX_RETURNED_MODEL
     conformal_set_size = (
         int(parsed["conformal_set_size"])
         if isinstance(parsed.get("conformal_set_size"), (int, float))
@@ -503,7 +503,7 @@ def try_decision_pua_fastpath(
                 "reason": esc_reason,
                 "confidence": round(best_prob, 4),
                 "provider_ms": provider_ms,
-                "requested_model": DEFAULT_PUA_MODEL,
+                "requested_model": DEFAULT_REFLEX_MODEL,
                 "returned_model": returned_model,
             }
         return {
@@ -515,7 +515,7 @@ def try_decision_pua_fastpath(
             "local_top1_idx": best_idx,
             "local_confidence": round(best_prob, 4),
             "provider_ms": provider_ms,
-            "requested_model": DEFAULT_PUA_MODEL,
+            "requested_model": DEFAULT_REFLEX_MODEL,
             "returned_model": returned_model,
             "dpo_log": cfg["dpo_log"],
         }
@@ -528,7 +528,7 @@ def try_decision_pua_fastpath(
         "confidence": round(best_prob, 4),
         "probabilities": prob_map,
         "provider_ms": provider_ms,
-        "requested_model": DEFAULT_PUA_MODEL,
+        "requested_model": DEFAULT_REFLEX_MODEL,
         "returned_model": returned_model,
         "surface": surface,
         "toc_hash": toc_hash,

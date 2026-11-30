@@ -39,13 +39,13 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 try:
-    from decision_pua_fastpath import (
-        log_sanitized_dpo_escalation as _pua_log_dpo,
-        try_decision_pua_fastpath as _try_pua_fastpath,
+    from reflex_fastpath import (
+        log_sanitized_dpo_escalation as _reflex_log_dpo,
+        try_reflex_fastpath as _try_reflex_fastpath,
     )
 except ImportError:
-    _try_pua_fastpath = None
-    _pua_log_dpo = None
+    _try_reflex_fastpath = None
+    _reflex_log_dpo = None
 
 SERVER_INFO = {"name": "agy-cua-jev", "version": "0.4.0"}
 DEFAULT_PROTOCOL = "2025-06-18"
@@ -762,71 +762,71 @@ def evaluate_jev_choice(
     route: JevRoute,
     accounting: SessionAccounting,
     http_post: Callable[[urllib.request.Request, float], tuple[int, str]] = _default_urlopen,
-    pua_http_post: Callable[[urllib.request.Request, float], tuple[int, str]] | None = None,
-    pua_env: Mapping[str, str] | None = None,
+    reflex_http_post: Callable[[urllib.request.Request, float], tuple[int, str]] | None = None,
+    reflex_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Try Decision-PUA local fast-path first, then call Jev once (zero retries) on escalation/fallback."""
+    """Try Reflex local fast-path first, then call Jev once (zero retries) on escalation/fallback."""
     started = time.perf_counter()
 
-    def _pua_decision_result(
+    def _reflex_decision_result(
         kind: str,
         selected_id: str,
-        pua_res: Mapping[str, Any],
+        reflex_res: Mapping[str, Any],
         note: str | None = None,
     ) -> dict[str, Any]:
         out: dict[str, Any] = {
             "schema": "agy_cua.jev_decision_v1",
             "kind": kind,
-            "reason": pua_res.get("reason") if kind != "selected" else None,
+            "reason": reflex_res.get("reason") if kind != "selected" else None,
             "pid": validated["pid"],
             "window_id": validated["window_id"],
             "snapshot_id": validated["snapshot_id"],
             "selected_id": selected_id,
-            "requested_model": str(pua_res.get("requested_model") or "decision-pua-modernbert-149m"),
-            "returned_model": str(pua_res.get("returned_model") or "decision-pua-modernbert-149m-sme2"),
+            "requested_model": str(reflex_res.get("requested_model") or "reflex-modernbert-149m"),
+            "returned_model": str(reflex_res.get("returned_model") or "reflex-modernbert-149m-sme2"),
             "sdk_identity": CLIENT_IDENTITY,
-            "route": "decision-pua-local",
-            "confidence": pua_res.get("confidence"),
-            "probabilities": dict(pua_res.get("probabilities") or {}),
-            "provider_ms": float(pua_res.get("provider_ms") or 0.0),
+            "route": "reflex-local",
+            "confidence": reflex_res.get("confidence"),
+            "probabilities": dict(reflex_res.get("probabilities") or {}),
+            "provider_ms": float(reflex_res.get("provider_ms") or 0.0),
             "accounting": accounting.to_dict(),
         }
         if note:
             out["note"] = note
         return out
 
-    pua_escalation: dict[str, Any] | None = None
-    if _try_pua_fastpath is not None and not accounting.halted:
-        pua_kwargs: dict[str, Any] = {"env": pua_env}
-        if pua_http_post is not None:
-            pua_kwargs["http_post"] = pua_http_post
-        pua_res = _try_pua_fastpath(validated, **pua_kwargs)
-        pua_outcome = pua_res.get("outcome")
-        if pua_outcome == "selected":
-            return _pua_decision_result("selected", str(pua_res["selected_id"]), pua_res)
-        if pua_outcome == "gate0_blocked":
-            return _pua_decision_result(
+    reflex_escalation: dict[str, Any] | None = None
+    if _try_reflex_fastpath is not None and not accounting.halted:
+        reflex_kwargs: dict[str, Any] = {"env": reflex_env}
+        if reflex_http_post is not None:
+            reflex_kwargs["http_post"] = reflex_http_post
+        reflex_res = _try_reflex_fastpath(validated, **reflex_kwargs)
+        reflex_outcome = reflex_res.get("outcome")
+        if reflex_outcome == "selected":
+            return _reflex_decision_result("selected", str(reflex_res["selected_id"]), reflex_res)
+        if reflex_outcome == "gate0_blocked":
+            return _reflex_decision_result(
                 "abstain",
                 "abstain",
-                pua_res,
-                note=f"Decision-PUA Gate-0 blocked ({pua_res.get('category','gate0')}): {pua_res.get('reason','')}",
+                reflex_res,
+                note=f"Reflex Gate-0 blocked ({reflex_res.get('category','gate0')}): {reflex_res.get('reason','')}",
             )
-        if pua_outcome == "toc_mismatch":
-            return _pua_decision_result(
+        if reflex_outcome == "toc_mismatch":
+            return _reflex_decision_result(
                 "reobserve",
                 "reobserve",
-                pua_res,
-                note=f"Decision-PUA Time-of-Check mismatch: {pua_res.get('reason','')}",
+                reflex_res,
+                note=f"Reflex Time-of-Check mismatch: {reflex_res.get('reason','')}",
             )
-        if pua_outcome == "abstain_airgapped":
-            return _pua_decision_result(
+        if reflex_outcome == "abstain_airgapped":
+            return _reflex_decision_result(
                 "abstain",
                 "abstain",
-                pua_res,
-                note=f"Decision-PUA air-gapped abstain (escalation_mode=off): {pua_res.get('reason','')}",
+                reflex_res,
+                note=f"Reflex air-gapped abstain (escalation_mode=off): {reflex_res.get('reason','')}",
             )
-        if pua_outcome == "escalate":
-            pua_escalation = pua_res
+        if reflex_outcome == "escalate":
+            reflex_escalation = reflex_res
 
     def error_result(reason: str, note: str | None = None) -> dict[str, Any]:
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -1056,19 +1056,19 @@ def evaluate_jev_choice(
 
     kind = "reobserve" if choice == "reobserve" else "abstain" if choice == "abstain" else "selected"
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    if pua_escalation and pua_escalation.get("dpo_log") and _pua_log_dpo is not None:
+    if reflex_escalation and reflex_escalation.get("dpo_log") and _reflex_log_dpo is not None:
         try:
-            _pua_log_dpo(
-                pua_escalation["dpo_log"],
-                surface=str(pua_escalation.get("surface") or "macos_ax"),
+            _reflex_log_dpo(
+                reflex_escalation["dpo_log"],
+                surface=str(reflex_escalation.get("surface") or "macos_ax"),
                 goal=str(validated["goal"]),
                 snapshot_id=str(validated["snapshot_id"]),
-                toc_hash=str(pua_escalation.get("toc_hash") or ""),
-                candidates=pua_escalation.get("exec_cands") or [],
-                local_model=str(pua_escalation.get("returned_model") or "decision-pua-local"),
-                local_top1_idx=pua_escalation.get("local_top1_idx"),
-                local_confidence=pua_escalation.get("local_confidence"),
-                escalation_reason=str(pua_escalation.get("reason") or "conformal_escalation"),
+                toc_hash=str(reflex_escalation.get("toc_hash") or ""),
+                candidates=reflex_escalation.get("exec_cands") or [],
+                local_model=str(reflex_escalation.get("returned_model") or "reflex-local"),
+                local_top1_idx=reflex_escalation.get("local_top1_idx"),
+                local_confidence=reflex_escalation.get("local_confidence"),
+                escalation_reason=str(reflex_escalation.get("reason") or "conformal_escalation"),
                 teacher_model=returned_model,
                 teacher_chosen_id=choice if kind == "selected" else None,
             )
