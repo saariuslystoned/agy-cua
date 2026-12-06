@@ -149,6 +149,61 @@ def _extract_sanitized_jev_entry(raw_output):
     return entry
 
 
+def _accumulate_event(summary, steps, jev_entries, event):
+    result_update = None
+    if event.get("event") == "result":
+        result = event.get("result") or {}
+        if not isinstance(result, dict):
+            raise ValueError("bad result")
+        usage = result.get("usage") or {}
+        if not isinstance(usage, dict):
+            raise ValueError("bad usage")
+        result_update = (result, usage)
+    step = event.get("step_update") or {}
+    if not isinstance(step, dict):
+        raise ValueError("bad step_update")
+    info = step.get("tool_info") or {}
+    if step and not isinstance(info, dict):
+        raise ValueError("bad tool_info")
+    if not isinstance(info, dict):
+        info = {}
+    params = info.get("parameters") or {}
+    if params and not isinstance(params, dict):
+        params = {}
+    if not isinstance(params, dict):
+        raise ValueError("bad parameters")
+    if result_update is not None:
+        result, usage = result_update
+        summary["result_seen"] = True
+        summary["final_status"] = result.get("status")
+        summary["token_usage"] = {
+            k: v
+            for k, v in usage.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+    if step.get("step_type") != "tool":
+        return
+    index = step.get("step_index")
+    previous = steps.get(index, {})
+    tool = params.get("ToolName") or step.get("tool_name") or previous.get("tool")
+    server = params.get("ServerName", previous.get("server"))
+    if tool == "view_file":
+        summary["skill_file_read"] |= any(
+            isinstance(v, str) and v.endswith("/SKILL.md") for v in params.values()
+        )
+    state = step.get("state")
+    steps[index] = {
+        "index": index,
+        "state": state,
+        "server": server,
+        "tool": tool,
+    }
+    if state == "DONE" and server in JEV_SERVERS:
+        jev_entry = _extract_sanitized_jev_entry(info.get("output"))
+        if jev_entry is not None:
+            jev_entries.append(jev_entry)
+
+
 def summarize(lines):
     steps = {}
     jev_entries = []
@@ -164,45 +219,10 @@ def summarize(lines):
             event = json.loads(line)
             if not isinstance(event, dict):
                 raise ValueError("non-object event")
+            _accumulate_event(summary, steps, jev_entries, event)
         except ValueError:
             summary["parse_errors"] += 1
             continue
-        if event.get("event") == "result":
-            result = event.get("result") or {}
-            summary["result_seen"] = True
-            summary["final_status"] = result.get("status")
-            usage = result.get("usage") or {}
-            summary["token_usage"] = {
-                k: v
-                for k, v in usage.items()
-                if isinstance(v, (int, float)) and not isinstance(v, bool)
-            }
-        step = event.get("step_update") or {}
-        if step.get("step_type") != "tool":
-            continue
-        info = step.get("tool_info") or {}
-        params = info.get("parameters") or {}
-        if not isinstance(params, dict):
-            params = {}
-        index = step.get("step_index")
-        previous = steps.get(index, {})
-        tool = params.get("ToolName") or step.get("tool_name") or previous.get("tool")
-        server = params.get("ServerName", previous.get("server"))
-        if tool == "view_file":
-            summary["skill_file_read"] |= any(
-                isinstance(v, str) and v.endswith("/SKILL.md") for v in params.values()
-            )
-        state = step.get("state")
-        steps[index] = {
-            "index": index,
-            "state": state,
-            "server": server,
-            "tool": tool,
-        }
-        if state == "DONE" and server in JEV_SERVERS:
-            jev_entry = _extract_sanitized_jev_entry(info.get("output"))
-            if jev_entry is not None:
-                jev_entries.append(jev_entry)
     summary["tools"] = list(steps.values())
     summary["jev_entries"] = jev_entries
     return summary

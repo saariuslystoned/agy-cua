@@ -186,5 +186,22 @@ class FixtureAdmissionTests(unittest.TestCase):
             runner.peer_fixtures = orig_peers
 
 
+class ProtocolFrameTests(unittest.TestCase):
+    def test_non_object_frame_is_a_protocol_error(self):
+        import queue
+        session = object.__new__(runner.NativeSession)
+        session.messages = queue.Queue()
+        session.messages.put([])
+        session.app_targets = set()
+        session.human_approved = False
+        session.event = lambda *args, **kwargs: None
+        session.observer = lambda message: None
+        session.send = lambda message: None
+        with self.assertRaises(Exception) as caught:
+            session.receive(0.2)
+        self.assertEqual(type(caught.exception), RuntimeError)
+        self.assertEqual(str(caught.exception), "native_session_protocol_error")
+
+
 if __name__ == "__main__":
     unittest.main()

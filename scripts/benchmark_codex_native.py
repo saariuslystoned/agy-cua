@@ -14,7 +14,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import queue
 import re
 import subprocess
 import sys
@@ -69,12 +68,12 @@ class NativeSession(Probe):
         super().__init__()
 
     def receive(self, timeout: float) -> dict:
-        try:
-            message = self.messages.get(timeout=timeout)
-        except queue.Empty as exc:
-            raise TimeoutError("native_session_timeout") from exc
-        if message is None:
-            raise RuntimeError("native_session_closed")
+        message = self._take(
+            timeout,
+            timeout_code="native_session_timeout",
+            closed_code="native_session_closed",
+            protocol_code="native_session_protocol_error",
+        )
         if "id" in message and "method" in message:
             if approved_request(message, self.app_targets, self.human_approved):
                 self.send({"id": message["id"], "result": {"action": "accept", "content": {}}})
@@ -297,12 +296,7 @@ def main() -> int:
         if session:
             session.close()
         if proc:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+            harness.reap_subprocess(proc)
         if driver:
             driver.close()
         harness.write_benchmark_summary(out, payload)
@@ -313,5 +307,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
