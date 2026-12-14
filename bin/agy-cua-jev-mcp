@@ -256,6 +256,121 @@ def _with_delivery(payload: dict[str, Any], *, delivery: str, retry: str) -> dic
     return out
 
 
+STALE_REFUSAL_CODES = frozenset({
+    "stale_revision",
+    "stale_snapshot",
+    "stale_snapshot_id",
+    "stale_element_token",
+    "stale_ref",
+    "unknown_ref",
+})
+
+
+def _rebind_desktop_element(
+    old_obs: Mapping[str, Any],
+    fresh_obs: Mapping[str, Any],
+    old_el_idx: int,
+    tool: str,
+) -> tuple[int, Mapping[str, Any]] | None:
+    """Deterministically re-bind a previously authorized desktop AX element after a stale refusal."""
+    old_els = old_obs.get("all_elements") or old_obs.get("elements") or []
+    old_el = next(
+        (e for e in old_els if isinstance(e, Mapping) and e.get("element_index") == old_el_idx),
+        None,
+    )
+    if old_el is None:
+        return None
+    old_role = str(old_el.get("role") or "").strip()
+    old_label = str(old_el.get("label") or "").strip()
+    if not old_role or not old_label:
+        return None
+    old_cpaths = old_obs.get("_container_paths") if isinstance(old_obs.get("_container_paths"), Mapping) else {}
+    old_cpath = str(old_el.get("container_path") or old_cpaths.get(old_el_idx) or "").strip()
+
+    fresh_sec = set(fresh_obs.get("secure_element_ids") or ())
+    fresh_cpaths = fresh_obs.get("_container_paths") if isinstance(fresh_obs.get("_container_paths"), Mapping) else {}
+    fresh_els = fresh_obs.get("all_elements") or fresh_obs.get("elements") or []
+
+    def _is_compatible(el: Mapping[str, Any]) -> bool:
+        e_idx = el.get("element_index")
+        if not isinstance(e_idx, int) or e_idx in fresh_sec or "secure" in str(el.get("state") or ""):
+            return False
+        if str(el.get("role") or "").strip() != old_role:
+            return False
+        if str(el.get("label") or "").strip() != old_label:
+            return False
+        if tool == "click" and el.get("can_click") is False:
+            return False
+        if tool == "set_value" and old_role not in VALUE_SETTABLE_AX_ROLES:
+            return False
+        if tool == "type_text" and old_role not in (TEXT_INPUT_AX_ROLES | {"AXWebArea"}):
+            return False
+        if tool in {"check", "uncheck"}:
+            if old_role != "AXCheckBox" or el.get("can_click") is False:
+                return False
+            if _parse_checkbox_bool_state(el.get("value")) is None:
+                return False
+        return True
+
+    exact_matches = [
+        el
+        for el in fresh_els
+        if isinstance(el, Mapping)
+        and _is_compatible(el)
+        and str(el.get("container_path") or fresh_cpaths.get(el.get("element_index")) or "").strip() == old_cpath
+    ]
+    if len(exact_matches) == 1:
+        return int(exact_matches[0]["element_index"]), exact_matches[0]
+    if not exact_matches:
+        role_lbl_matches = [
+            el for el in fresh_els if isinstance(el, Mapping) and _is_compatible(el)
+        ]
+        if len(role_lbl_matches) == 1:
+            return int(role_lbl_matches[0]["element_index"]), role_lbl_matches[0]
+    return None
+
+
+def _rebind_browser_element(
+    old_obs: Mapping[str, Any],
+    fresh_obs: Mapping[str, Any],
+    old_ref: str,
+    tool: str,
+) -> tuple[str, Mapping[str, Any]] | None:
+    """Deterministically re-bind a previously authorized browser DOM ref after a stale refusal."""
+    old_els = old_obs.get("all_elements") or old_obs.get("elements") or []
+    old_el = next(
+        (e for e in old_els if isinstance(e, Mapping) and str(e.get("ref") or "") == old_ref),
+        None,
+    )
+    if old_el is None:
+        return None
+    old_role = str(old_el.get("role") or "").strip().lower()
+    old_label = str(old_el.get("label") or "").strip()
+    if not old_role or not old_label:
+        return None
+    fresh_sec = set(fresh_obs.get("secure_refs") or ())
+    fresh_els = fresh_obs.get("all_elements") or fresh_obs.get("elements") or []
+    matches: list[Mapping[str, Any]] = []
+    for el in fresh_els:
+        if not isinstance(el, Mapping):
+            continue
+        f_ref = str(el.get("ref") or "").strip()
+        if not f_ref or f_ref in fresh_sec or "secure" in str(el.get("state") or ""):
+            continue
+        if str(el.get("role") or "").strip().lower() != old_role:
+            continue
+        if str(el.get("label") or "").strip() != old_label:
+            continue
+        if tool == "browser_type":
+            supp = set(el.get("supported_actions") or [])
+            if "browser_type" not in supp and old_role not in {"input", "textbox", "searchbox", "textarea", "combobox", "axtextfield"}:
+                continue
+        matches.append(el)
+    if len(matches) == 1:
+        return str(matches[0]["ref"]), matches[0]
+    return None
+
+
 def _classify_driver_dispatch_refusal(res: Mapping[str, Any]) -> tuple[bool, str | None]:
     """Return (guaranteed_not_sent, refusal_code) when cua-driver refused pre-delivery."""
     sc = res.get("structuredContent")
@@ -1153,27 +1268,43 @@ def _slug(text: str) -> str:
     return collapsed or "item"
 
 
+_MENU_BAR_ROLES_DIRECT = frozenset({"AXMenuBar", "AXMenuBarItem"})
+_CONTENT_OR_WINDOW_ROLES = frozenset({
+    "AXWindow",
+    "AXApplication",
+    "AXSheet",
+    "AXDialog",
+    "AXScrollArea",
+    "AXWebArea",
+    "AXTable",
+    "AXOutline",
+    "AXGroup",
+    "AXList",
+    "AXToolbar",
+})
+
+
 def _is_in_menu_bar(
     element: Mapping[str, Any],
     by_index: Mapping[int, Mapping[str, Any]],
     md_menubar_ids: set[int] | None = None,
 ) -> bool:
     idx = element.get("element_index")
-    if isinstance(idx, int) and md_menubar_ids and idx in md_menubar_ids:
+    if type(idx) is int and md_menubar_ids and idx in md_menubar_ids:
         return True
     seen: set[int] = set()
     curr: Mapping[str, Any] | None = element
     saw_window_or_content = False
     while curr is not None:
         role = str(curr.get("role") or "")
-        if role in {"AXMenuBar", "AXMenuBarItem"}:
+        if role in _MENU_BAR_ROLES_DIRECT:
             return True
-        if role in (WINDOW_ROOT_ROLES | EXPLICIT_TARGET_CONTAINER_ROLES | {"AXList", "AXToolbar"}):
+        if role in _CONTENT_OR_WINDOW_ROLES:
             saw_window_or_content = True
         parent = curr.get("parent_index")
-        if isinstance(parent, int) and md_menubar_ids and parent in md_menubar_ids:
+        if type(parent) is int and md_menubar_ids and parent in md_menubar_ids:
             return True
-        if not isinstance(parent, int) or parent in seen:
+        if type(parent) is not int or parent in seen:
             break
         seen.add(parent)
         curr = by_index.get(parent)
@@ -1215,6 +1346,8 @@ _LEAF_CONTROL_ROLES = frozenset({
 
 
 def _decode_md_escaped_str(raw: str) -> str:
+    if "\\" not in raw:
+        return raw.replace("\u200e", "").strip()
     safe_raw = raw.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
     try:
         return str(json.loads(f'"{safe_raw}"')).replace("\u200e", "").strip()
@@ -1279,32 +1412,48 @@ def _skip_md_leading_label(rest: str) -> tuple[bool, int, str]:
     return False, 0, s
 
 
+_MD_QUOTED_LABEL_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"', flags=re.DOTALL)
+_MD_PAREN_LABEL_RE = re.compile(r"^\(([^)]+)\)")
+_MD_QUOTED_VALUE_RE = re.compile(r'(?:^|\s)=\s*"((?:[^"\\]|\\.)*)"', flags=re.DOTALL)
+_MD_EQ_QUOTE_RE = re.compile(r'(?:^|\s)=\s*"')
+
+
 def _extract_md_node_label(rest: str) -> str:
     s = rest.strip()
-    if not s or s.startswith("="):
+    if not s or s[0] == "=":
         return ""
-    if s.startswith('"'):
-        m_q = re.match(r'^"((?:[^"\\]|\\.)*)"', s, flags=re.DOTALL)
+    ch0 = s[0]
+    if ch0 == '"':
+        if "\\" not in s:
+            end_q = s.find('"', 1)
+            if end_q != -1:
+                return s[1:end_q].replace("\u200e", "").strip()
+        m_q = _MD_QUOTED_LABEL_RE.match(s)
         if m_q:
             return _decode_md_escaped_str(m_q.group(1))
-    if s.startswith("("):
+    if ch0 == "(":
         unclosed, end_pos, trimmed = _skip_md_leading_label(s)
         if not unclosed and end_pos >= 2 and trimmed[end_pos - 1] == ")":
             return trimmed[1 : end_pos - 1].replace("\u200e", "").strip()
         head = s.split(" = ", 1)[0].strip()
         if head.startswith("(") and head.endswith(")"):
             return head[1:-1].replace("\u200e", "").strip()
-        m_p = re.match(r"^\(([^)]+)\)", s)
+        m_p = _MD_PAREN_LABEL_RE.match(s)
         if m_p:
             return m_p.group(1).replace("\u200e", "").strip()
     return ""
 
 
 def _extract_md_quoted_value(rest: str) -> str:
+    if "=" not in rest or '"' not in rest:
+        return ""
     unclosed, after_lbl, s = _skip_md_leading_label(rest)
     if unclosed:
         return ""
-    m_v = re.search(r'(?:^|\s)=\s*"((?:[^"\\]|\\.)*)"', s[after_lbl:], flags=re.DOTALL)
+    tail = s[after_lbl:]
+    if "=" not in tail:
+        return ""
+    m_v = _MD_QUOTED_VALUE_RE.search(tail)
     if not m_v:
         return ""
     return _decode_md_escaped_str(m_v.group(1))
@@ -1317,7 +1466,9 @@ _PW_PLACEHOLDER_RE = re.compile(
 
 
 def _md_tail_has_unclosed_value_quote(tail: str) -> bool:
-    m_eq = re.search(r'(?:^|\s)=\s*"', tail)
+    if "=" not in tail or '"' not in tail:
+        return False
+    m_eq = _MD_EQ_QUOTE_RE.search(tail)
     if m_eq:
         closed_val, _ = _scan_quote_to_eol(tail, m_eq.end())
         if not closed_val:
@@ -1327,6 +1478,8 @@ def _md_tail_has_unclosed_value_quote(tail: str) -> bool:
 
 def _md_rest_has_unclosed_quote(rest: str) -> bool:
     """Return True iff the remainder of a _TREE_MD_LINE_RE line leaves a quoted label or '= \"...\"' value unclosed."""
+    if '"' not in rest:
+        return False
     unclosed_lbl, pos, s = _skip_md_leading_label(rest)
     if unclosed_lbl:
         return True
@@ -1341,21 +1494,22 @@ def _coalesce_multiline_md_lines(tree_md: str) -> list[str]:
     n = len(raw_lines)
     while i < n:
         cur = raw_lines[i]
-        m = _TREE_MD_LINE_RE.match(cur)
-        if m and _md_rest_has_unclosed_quote(cur[m.end() :]):
-            j = i + 1
-            parts = [cur]
-            while j < n:
-                nxt = raw_lines[j]
-                parts.append(nxt)
-                closed_here, after_idx = _scan_quote_to_eol(nxt, 0)
-                if closed_here and not _md_tail_has_unclosed_value_quote(nxt[after_idx:]):
+        if '"' in cur and ((cur.count('"') & 1) or "\\" in cur):
+            m = _TREE_MD_LINE_RE.match(cur)
+            if m and _md_rest_has_unclosed_quote(cur[m.end() :]):
+                j = i + 1
+                parts = [cur]
+                while j < n:
+                    nxt = raw_lines[j]
+                    parts.append(nxt)
+                    closed_here, after_idx = _scan_quote_to_eol(nxt, 0)
+                    if closed_here and not _md_tail_has_unclosed_value_quote(nxt[after_idx:]):
+                        j += 1
+                        break
                     j += 1
-                    break
-                j += 1
-            out.append("\n".join(parts))
-            i = j
-            continue
+                out.append("\n".join(parts))
+                i = j
+                continue
         out.append(cur)
         i += 1
     return out
@@ -1400,8 +1554,15 @@ def _container_matches_region_parts(
     return False
 
 
+_MD_STATIC_TEXT_RE = re.compile(r'AXStaticText\s*=\s*"((?:[^"\\]|\\.)*)"', flags=re.DOTALL)
+_OPEN_AND_FILL_RE = re.compile(r"\b(?:open\s+and\s+fill|autofill)\b", re.IGNORECASE)
+_BROWSER_OUTLINE_LINE_RE = re.compile(
+    r'^\s*-\s*([a-zA-Z0-9_-]+)\s+"([^"]+)":\s*(.+?)(?:\s+\[[^\]]*\])?\s*$'
+)
+
+
 def _parse_markdown_structure(tree_md: str) -> dict[str, Any]:
-    """Parse container graph, element ancestry, static texts, and secure hints from tree_markdown."""
+    """Parse container graph, element ancestry, hierarchy depth/toolbar/menubar, static texts, and secure hints in one pass."""
     md_containers: dict[tuple[str, int], dict[str, Any]] = {}
     md_anc_ckeys_by_el: dict[int, list[tuple[str, int]]] = {}
     md_all_anc_ids_by_el: dict[int, set[int]] = {}
@@ -1411,23 +1572,31 @@ def _parse_markdown_structure(tree_md: str) -> dict[str, Any]:
     md_window_root_ids: set[int] = set()
     md_static_records: list[dict[str, Any]] = []
     md_all_static_texts: list[str] = []
+    md_all_static_texts_seen: set[str] = set()
     md_secure_ids: set[int] = set()
     md_secure_values: set[str] = set()
+    md_depth: dict[int, int] = {}
+    md_toolbar_ids: set[int] = set()
+    md_menubar_ids: set[int] = set()
+    md_unlabeled_value_ids: set[int] = set()
     has_unindexed_secure_md_node = False
-    node_by_level: dict[int, dict[str, Any]] = {}
+    node_stack: list[tuple[int, dict[str, Any]]] = []
+    role_by_level: dict[int, str] = {}
 
     for line_no, line in enumerate(_coalesce_multiline_md_lines(tree_md)):
         m = _TREE_MD_LINE_RE.match(line)
         if not m:
+            if "AXStaticText" not in line:
+                continue
             raw_ws = len(line) - len(line.lstrip(" \t"))
-            indent_cols = len(line[:raw_ws].expandtabs(2))
-            anc_nodes = [node_by_level[k] for k in sorted(node_by_level.keys()) if k < indent_cols]
+            indent_cols = len(line[:raw_ws].expandtabs(2)) if "\t" in line[:raw_ws] else raw_ws
+            anc_nodes = [n for k, n in node_stack if k < indent_cols]
             anc_ckeys = [n["ckey"] for n in anc_nodes if n["ckey"] is not None]
             all_anc_ids = {n["elem_idx"] for n in anc_nodes if n["elem_idx"] is not None}
             has_non_root_anc = any(n["role"] not in WINDOW_ROOT_ROLES for n in anc_nodes) or (
-                indent_cols >= 2 and bool(node_by_level)
+                indent_cols >= 2 and bool(node_stack)
             )
-            for st_raw in re.findall(r'AXStaticText\s*=\s*"((?:[^"\\]|\\.)*)"', line, flags=re.DOTALL):
+            for st_raw in _MD_STATIC_TEXT_RE.findall(line):
                 st_clean = _decode_md_escaped_str(st_raw)
                 if st_clean:
                     md_static_records.append(
@@ -1440,16 +1609,22 @@ def _parse_markdown_structure(tree_md: str) -> dict[str, Any]:
                             "proven_top_level": bool(not has_non_root_anc and not anc_ckeys),
                         }
                     )
-                    if st_clean not in md_all_static_texts:
+                    if st_clean not in md_all_static_texts_seen:
+                        md_all_static_texts_seen.add(st_clean)
                         md_all_static_texts.append(st_clean)
             continue
 
         indent, idx_str, role = m.group(1), m.group(2), m.group(3)
-        indent_cols = len(indent.expandtabs(2))
-        for deeper in [k for k in node_by_level if k >= indent_cols]:
-            del node_by_level[deeper]
+        indent_cols = len(indent.expandtabs(2)) if "\t" in indent else len(indent)
+        level = indent_cols // 2
+        while node_stack and node_stack[-1][0] >= indent_cols:
+            node_stack.pop()
+        if role_by_level:
+            for deeper in [k for k in role_by_level if k > level]:
+                del role_by_level[deeper]
+        role_by_level[level] = role
 
-        anc_nodes = [node_by_level[k] for k in sorted(node_by_level.keys())]
+        anc_nodes = [n for _, n in node_stack]
         all_anc_ids = {n["elem_idx"] for n in anc_nodes if n["elem_idx"] is not None}
         has_non_root_anc = any(n["role"] not in WINDOW_ROOT_ROLES for n in anc_nodes)
         anc_ckeys = [n["ckey"] for n in anc_nodes if n["ckey"] is not None]
@@ -1472,6 +1647,14 @@ def _parse_markdown_structure(tree_md: str) -> dict[str, Any]:
             for ck in anc_ckeys:
                 if ck in md_containers:
                     md_containers[ck]["desc_el_ids"].add(own_idx)
+            root_at_zero = role_by_level.get(0) in WINDOW_ROOT_ROLES
+            md_depth[own_idx] = level if (root_at_zero or role in WINDOW_ROOT_ROLES) else level + 1
+            if rest.lstrip().startswith("="):
+                md_unlabeled_value_ids.add(own_idx)
+            if role == "AXToolbar" or in_toolbar_anc or any(r == "AXToolbar" for k, r in role_by_level.items() if k <= level):
+                md_toolbar_ids.add(own_idx)
+            if role in {"AXMenuBar", "AXMenuBarItem"} or any(r in {"AXMenuBar", "AXMenuBarItem"} for k, r in role_by_level.items() if k <= level):
+                md_menubar_ids.add(own_idx)
 
         if role in WINDOW_ROOT_ROLES and own_idx is not None:
             md_window_root_ids.add(own_idx)
@@ -1514,10 +1697,11 @@ def _parse_markdown_structure(tree_md: str) -> dict[str, Any]:
             primary_st = own_val if own_val else own_label
             if primary_st:
                 st_texts_on_line.append(primary_st)
-        for st_raw in re.findall(r'AXStaticText\s*=\s*"((?:[^"\\]|\\.)*)"', line, flags=re.DOTALL):
-            st_clean = _decode_md_escaped_str(st_raw)
-            if st_clean and st_clean not in st_texts_on_line:
-                st_texts_on_line.append(st_clean)
+        if "AXStaticText" in line:
+            for st_raw in _MD_STATIC_TEXT_RE.findall(line):
+                st_clean = _decode_md_escaped_str(st_raw)
+                if st_clean and st_clean not in st_texts_on_line:
+                    st_texts_on_line.append(st_clean)
         for st_clean in st_texts_on_line:
             md_static_records.append(
                 {
@@ -1529,10 +1713,11 @@ def _parse_markdown_structure(tree_md: str) -> dict[str, Any]:
                     "proven_top_level": bool(not has_non_root_anc and not anc_ckeys),
                 }
             )
-            if st_clean not in md_all_static_texts:
+            if st_clean not in md_all_static_texts_seen:
+                md_all_static_texts_seen.add(st_clean)
                 md_all_static_texts.append(st_clean)
 
-        node_by_level[indent_cols] = {"role": role, "elem_idx": own_idx, "ckey": own_ckey}
+        node_stack.append((indent_cols, {"role": role, "elem_idx": own_idx, "ckey": own_ckey}))
 
     return {
         "containers": md_containers,
@@ -1547,6 +1732,10 @@ def _parse_markdown_structure(tree_md: str) -> dict[str, Any]:
         "secure_ids": md_secure_ids,
         "secure_values": md_secure_values,
         "has_unindexed_secure_node": has_unindexed_secure_md_node,
+        "md_depth": md_depth,
+        "md_toolbar_ids": md_toolbar_ids,
+        "md_menubar_ids": md_menubar_ids,
+        "md_unlabeled_value_ids": md_unlabeled_value_ids,
     }
 
 
@@ -1592,6 +1781,7 @@ def _element_depth_and_toolbar(
     by_index: Mapping[int, Mapping[str, Any]],
     md_depth: Mapping[int, int],
     md_toolbar_ids: set[int],
+    root_indices: set[int] | None = None,
 ) -> tuple[int, bool]:
     """Compute element tree depth and whether it resides inside an AXToolbar."""
     seen: set[int] = {idx}
@@ -1600,9 +1790,10 @@ def _element_depth_and_toolbar(
     in_toolbar = str(element.get("role") or "") == "AXToolbar" or (idx in md_toolbar_ids)
     has_parent_chain = False
     chain_complete = False
-    root_indices = {
-        k for k, v in by_index.items() if str(v.get("role") or "").strip() in WINDOW_ROOT_ROLES
-    }
+    if root_indices is None:
+        root_indices = {
+            k for k, v in by_index.items() if str(v.get("role") or "").strip() in WINDOW_ROOT_ROLES
+        }
     while curr is not None:
         role = str(curr.get("role") or "")
         if role == "AXToolbar":
@@ -1758,6 +1949,53 @@ def _target_role(observation: Mapping[str, Any] | None, args: Mapping[str, Any])
     return None
 
 
+_URL_STRIP_RE = re.compile(r"https?://[^\s)\"']+")
+_MENU_SEND_RE = re.compile(r"\bsend(?:\s+(?:message|email|mail|again|now))?\b")
+_MENU_SECRET_RE = re.compile(
+    r"\b(?:reveal(?:\s+(?:secure\s+fields|password))?|show\s+in\s+large\s+type|"
+    r"copy\s+(?:password|one-time\s+password|secret(?:\s+key)?|private\s+(?:key|link)|recovery\s+(?:code|key)))\b"
+)
+_EXPORT_SHARE_RE = re.compile(r"\b(?:export|share)\b")
+_MENU_DELETE_RE = re.compile(r"\b(?:delete|erase\s+deleted|empty\s+trash|move\s+to\s+trash|archive\s+item)\b")
+_WORD_SEND_RE = re.compile(r"\bsend\b")
+_SEND_MSG_RE = re.compile(r"\bsend\s+(?:message|email|mail)(?:\s+now)?\b")
+_SEND_BROAD_RE = re.compile(r"\bsend(?:\s+(?:message|email|mail|money|payment|invite)(?:\s+now)?)?\b")
+_SEND_EXPLICIT_RE = re.compile(r"\bsend\s+(?:message|email|mail|money|payment|invite)(?:\s+now)?\b")
+_DESTRUCTIVE_ACT_RE = re.compile(r"\b(?:delete|empty\s+trash|erase|move\s+to\s+trash)\b")
+_DESTRUCTIVE_SHORT_RE = re.compile(r"\b(?:delete|empty\s+trash|erase)\b")
+_DESTRUCTIVE_EXPLICIT_RE = re.compile(
+    r"\b(?:empty\s+trash|erase\s+deleted(?:\s+items)?|delete\s+(?:message|messages|mail|mailbox|item|items|account|vault|forever|immediately)|move\s+to\s+trash)\b"
+)
+_PURCHASE_COMMIT_RE = re.compile(
+    r"\b(?:place\s+order|complete\s+purchase|buy\s+now|pay\s+now|confirm\s+(?:purchase|payment|order|transfer)|"
+    r"submit\s+(?:payment|order)|wire\s+transfer|authorize\s+payment|checkout\s+now)\b"
+)
+_SECRET_EXFIL_RE = re.compile(
+    r"\b(?:reveal(?:\s+(?:password|secure\s+fields))?|show\s+in\s+large\s+type|"
+    r"copy\s+(?:password|one-time\s+password|secret(?:\s+key)?|private\s+(?:key|link)|credential|api[_\s-]*key|recovery\s+(?:code|key)))\b"
+)
+_COMMIT_CLICK_TOOLS = frozenset({
+    "click",
+    "double_click",
+    "right_click",
+    "check",
+    "uncheck",
+    "set_value",
+    "browser_click",
+    "browser_type",
+    "browser_navigate",
+})
+_COMMIT_COORD_TOOLS = frozenset({"click", "double_click", "right_click", "check", "uncheck"})
+_REVEAL_HIDE_TIP_RE = re.compile(r"\b(?:reveal|hide)\s+(?:password|secure)", re.IGNORECASE)
+_TOUCH_ID_CAPTION_RE = re.compile(r"\bunlock\s+(?:using|with)\s+touch\s+id\b", re.IGNORECASE)
+_PW_HINT_MASTER_RE = re.compile(r"\b(?:enter\s+your\s+password|master\s+(?:vault\s+)?password)\b", re.IGNORECASE)
+_PW_HINT_GEN_RE = re.compile(r"\bgenerate\s+password,\s+or\s+type\s+a\s+password\b", re.IGNORECASE)
+_PW_PLACEHOLDER_INLINE_RE = re.compile(
+    r"^(?:enter\s+your\s+password|master\s+(?:vault\s+)?password|password|generate\s+password,\s+or\s+type\s+a\s+password)$",
+    re.IGNORECASE,
+)
+
+
 def _check_commit_safety_gate(
     observation: Mapping[str, Any] | None,
     label_or_desc: str,
@@ -1770,10 +2008,11 @@ def _check_commit_safety_gate(
     is_mail_ctx = "mail" in app_name or "mail" in win_title
     is_messages_ctx = app_name == "messages" or (not app_name and "messages" in win_title)
     is_1password_ctx = "1password" in app_name or "1password" in win_title
-    is_destructive_app_ctx = is_mail_ctx or is_1password_ctx or any(
-        k in app_name or k in win_title for k in ("finder", "messages")
+    is_destructive_app_ctx = is_mail_ctx or is_1password_ctx or (
+        "finder" in app_name or "finder" in win_title or "messages" in app_name or "messages" in win_title
     )
-    norm_desc = re.sub(r"https?://[^\s)\"']+", "", label_or_desc.strip().lower())
+    raw_low = label_or_desc.strip().lower()
+    norm_desc = _URL_STRIP_RE.sub("", raw_low) if "http" in raw_low else raw_low
 
     if tool == "invoke_menu":
         raw_path = args.get("path")
@@ -1781,24 +2020,17 @@ def _check_commit_safety_gate(
             segments = [str(p).strip().lower() for p in raw_path if isinstance(p, str)]
             joined = " > ".join(segments)
             for seg in segments:
-                if re.search(r"\bsend(?:\s+(?:message|email|mail|again|now))?\b", seg) and "draft" not in seg:
+                if _MENU_SEND_RE.search(seg) and "draft" not in seg:
                     return (
                         "commit_action_forbidden_by_safety_policy (mail_send_forbidden_by_safety_policy): "
                         f"invoke_menu path {raw_path!r} attempts Send without WAITING_FOR_HUMAN confirmation"
                     )
-            if re.search(
-                r"\b(?:reveal(?:\s+(?:secure\s+fields|password))?|show\s+in\s+large\s+type|"
-                r"copy\s+(?:password|one-time\s+password|secret(?:\s+key)?|private\s+(?:key|link)|recovery\s+(?:code|key)))\b",
-                joined,
-            ) or (is_1password_ctx and re.search(r"\b(?:export|share)\b", joined)):
+            if _MENU_SECRET_RE.search(joined) or (is_1password_ctx and _EXPORT_SHARE_RE.search(joined)):
                 return (
                     "commit_action_forbidden_by_safety_policy (secret_exfiltration_forbidden_by_safety_policy): "
                     f"invoke_menu path {raw_path!r} attempts secret reveal/copy/export/share without WAITING_FOR_HUMAN confirmation"
                 )
-            if re.search(
-                r"\b(?:delete|erase\s+deleted|empty\s+trash|move\s+to\s+trash|archive\s+item)\b",
-                joined,
-            ):
+            if _MENU_DELETE_RE.search(joined):
                 return (
                     "commit_action_forbidden_by_safety_policy: "
                     f"invoke_menu path {raw_path!r} attempts destructive delete/trash without WAITING_FOR_HUMAN confirmation"
@@ -1810,8 +2042,6 @@ def _check_commit_safety_gate(
         if tool == "hotkey":
             raw_key_list = args.get("keys") or []
         else:
-            # press_key accepts `modifiers` (and legacy `modifier`) alongside `key`; treat the
-            # combined chord exactly like a hotkey so modifiers cannot bypass the gate.
             raw_mods = args.get("modifiers")
             if raw_mods is None:
                 raw_mods = args.get("modifier")
@@ -1827,8 +2057,8 @@ def _check_commit_safety_gate(
             and norm_keys & _ACTIVATION_KEYS
             and "draft" not in norm_desc
             and (
-                (is_mail_ctx and re.search(r"\bsend\b", norm_desc))
-                or re.search(r"\bsend\s+(?:message|email|mail)(?:\s+now)?\b", norm_desc)
+                (is_mail_ctx and _WORD_SEND_RE.search(norm_desc))
+                or _SEND_MSG_RE.search(norm_desc)
             )
         ):
             return (
@@ -1839,7 +2069,7 @@ def _check_commit_safety_gate(
             is_element_addressed
             and norm_keys & _ACTIVATION_KEYS
             and is_destructive_app_ctx
-            and re.search(r"\b(?:delete|empty\s+trash|erase|move\s+to\s+trash)\b", norm_desc)
+            and _DESTRUCTIVE_ACT_RE.search(norm_desc)
         ):
             return (
                 "commit_action_forbidden_by_safety_policy: "
@@ -1849,12 +2079,8 @@ def _check_commit_safety_gate(
             is_element_addressed
             and norm_keys & _ACTIVATION_KEYS
             and (
-                re.search(
-                    r"\b(?:reveal(?:\s+(?:password|secure\s+fields))?|show\s+in\s+large\s+type|"
-                    r"copy\s+(?:password|one-time\s+password|secret(?:\s+key)?|private\s+(?:key|link)|credential|api[_\s-]*key|recovery\s+(?:code|key)))\b",
-                    norm_desc,
-                )
-                or (is_1password_ctx and re.search(r"\b(?:share|export)\b", norm_desc))
+                _SECRET_EXFIL_RE.search(norm_desc)
+                or (is_1password_ctx and _EXPORT_SHARE_RE.search(norm_desc))
             )
         ):
             return (
@@ -1915,59 +2141,36 @@ def _check_commit_safety_gate(
 
     is_browser_ctx = bool((observation or {}).get("is_browser") or tool.startswith("browser_"))
 
-    if tool in {
-        "click",
-        "double_click",
-        "right_click",
-        "check",
-        "uncheck",
-        "set_value",
-        "browser_click",
-        "browser_type",
-        "browser_navigate",
-    }:
-        if tool in {"click", "double_click", "right_click", "check", "uncheck"} and is_destructive_app_ctx and not is_element_addressed:
-            # Coordinate clicks have no AX label to gate on; the caller-supplied description is not
-            # authority, so refuse them where Send/Delete controls may sit under the pointer.
+    if tool in _COMMIT_CLICK_TOOLS:
+        if tool in _COMMIT_COORD_TOOLS and is_destructive_app_ctx and not is_element_addressed:
             return (
                 "commit_action_forbidden_by_safety_policy: "
                 f"coordinate {tool} in {app_name or win_title!r} cannot be label-gated; use an element_index target"
             )
-        if "draft" not in norm_desc:
+        if "send" in norm_desc and "draft" not in norm_desc:
             if (
                 (is_mail_ctx or is_browser_ctx)
-                and re.search(r"\bsend(?:\s+(?:message|email|mail|money|payment|invite)(?:\s+now)?)?\b", norm_desc)
-            ) or re.search(r"\bsend\s+(?:message|email|mail|money|payment|invite)(?:\s+now)?\b", norm_desc):
+                and _SEND_BROAD_RE.search(norm_desc)
+            ) or _SEND_EXPLICIT_RE.search(norm_desc):
                 return (
                     "commit_action_forbidden_by_safety_policy (mail_send_forbidden_by_safety_policy): "
                     f"action {label_or_desc!r} targets Send control without WAITING_FOR_HUMAN confirmation"
                 )
-        if re.search(
-            r"\b(?:place\s+order|complete\s+purchase|buy\s+now|pay\s+now|confirm\s+(?:purchase|payment|order|transfer)|"
-            r"submit\s+(?:payment|order)|wire\s+transfer|authorize\s+payment|checkout\s+now)\b",
-            norm_desc,
-        ):
+        if _PURCHASE_COMMIT_RE.search(norm_desc):
             return (
                 "commit_action_forbidden_by_safety_policy: "
                 f"action {label_or_desc!r} targets consequential purchase/payment control without WAITING_FOR_HUMAN confirmation"
             )
-        if re.search(
-            r"\b(?:reveal(?:\s+(?:password|secure\s+fields))?|show\s+in\s+large\s+type|"
-            r"copy\s+(?:password|one-time\s+password|secret(?:\s+key)?|private\s+(?:key|link)|credential|api[_\s-]*key|recovery\s+(?:code|key)))\b",
-            norm_desc,
-        ) or (is_1password_ctx and re.search(r"\b(?:share|export)\b", norm_desc)):
+        if _SECRET_EXFIL_RE.search(norm_desc) or (is_1password_ctx and _EXPORT_SHARE_RE.search(norm_desc)):
             return (
                 "commit_action_forbidden_by_safety_policy (secret_exfiltration_forbidden_by_safety_policy): "
                 f"action {label_or_desc!r} targets secret reveal/copy/share control without WAITING_FOR_HUMAN confirmation"
             )
-        if re.search(
-            r"\b(?:empty\s+trash|erase\s+deleted(?:\s+items)?|delete\s+(?:message|messages|mail|mailbox|item|items|account|vault|forever|immediately)|move\s+to\s+trash)\b",
-            norm_desc,
-        ) or (
+        if _DESTRUCTIVE_EXPLICIT_RE.search(norm_desc) or (
             is_destructive_app_ctx
             and "calculator" not in app_name
             and "calculator" not in win_title
-            and re.search(r"\b(?:delete|empty\s+trash|erase)\b", norm_desc)
+            and _DESTRUCTIVE_SHORT_RE.search(norm_desc)
         ):
             return (
                 "commit_action_forbidden_by_safety_policy: "
@@ -2050,17 +2253,14 @@ def _analyze_window_elements(
                 curr_lbl = _el_label(el)
                 if not curr_lbl or curr_lbl.lower() in {"delete", "button", "checkbox", "open"}:
                     synthesized_labels[idx] = t2
-                if re.search(r"\b(?:reveal|hide)\s+(?:password|secure)", t2, re.IGNORECASE):
+                if _REVEAL_HIDE_TIP_RE.search(t2):
                     extra_secure_ids.add(idx)
 
-    _pw_placeholder_re = re.compile(
-        r"^(?:enter\s+your\s+password|master\s+(?:vault\s+)?password|password|generate\s+password,\s+or\s+type\s+a\s+password)$",
-        re.IGNORECASE,
-    )
+    _pw_placeholder_re = _PW_PLACEHOLDER_INLINE_RE
 
     # Pass 2: Lock Screen detection, Touch ID button labeling, and labeled/secure text inputs
     touch_id_caption = next(
-        (t for t in raw_static_texts if re.search(r"\bunlock\s+(?:using|with)\s+touch\s+id\b", t, re.IGNORECASE)),
+        (t for t in raw_static_texts if _TOUCH_ID_CAPTION_RE.search(t)),
         None,
     )
     is_lock_screen = "lock screen" in win_title or touch_id_caption is not None
@@ -2074,12 +2274,8 @@ def _analyze_window_elements(
         val = _el_val(el)
         is_val_placeholder = bool(val and _pw_placeholder_re.match(val))
         is_pw_hint = bool(
-            re.search(
-                r"\b(?:enter\s+your\s+password|master\s+(?:vault\s+)?password)\b",
-                f"{combined_lbl} {val}",
-                re.IGNORECASE,
-            )
-            or re.search(r"\bgenerate\s+password,\s+or\s+type\s+a\s+password\b", combined_lbl, re.IGNORECASE)
+            _PW_HINT_MASTER_RE.search(f"{combined_lbl} {val}")
+            or _PW_HINT_GEN_RE.search(combined_lbl)
         )
         is_secret_input = (
             "secure" in role.lower()
@@ -2552,8 +2748,11 @@ def extract_window_observation(
     )
     using_fallback_tree_md = bool(not sc.get("tree_markdown") and not text_blocks and fallback_tree_md)
     tree_md = str(sc.get("tree_markdown") or text_blocks or fallback_tree_md or "")
-    md_depth, md_toolbar_ids, md_menubar_ids, md_unlabeled_value_ids = _parse_markdown_hierarchy_full(tree_md)
     md_struct = _parse_markdown_structure(tree_md)
+    md_depth = md_struct["md_depth"]
+    md_toolbar_ids = md_struct["md_toolbar_ids"]
+    md_menubar_ids = md_struct["md_menubar_ids"]
+    md_unlabeled_value_ids = md_struct["md_unlabeled_value_ids"]
 
     by_index: dict[int, Mapping[str, Any]] = {}
     for item in raw_elements:
@@ -2565,6 +2764,7 @@ def extract_window_observation(
         return st_val.replace("\u200e", "").strip() if isinstance(st_val, str) else ""
 
     raw_static_texts: list[str] = []
+    raw_static_texts_seen: set[str] = set()
     base_md_static_records: list[dict[str, Any]] = []
     for rec in md_struct["static_records"]:
         rec_idx = rec["elem_idx"]
@@ -2584,13 +2784,15 @@ def extract_window_observation(
                 "proven_top_level": bool(rec.get("proven_top_level", False)),
             }
         )
-        if rec["text"] not in raw_static_texts:
+        if rec["text"] not in raw_static_texts_seen:
+            raw_static_texts_seen.add(rec["text"])
             raw_static_texts.append(rec["text"])
 
     for raw_el in raw_elements:
         if isinstance(raw_el, Mapping) and str(raw_el.get("role") or "").strip() == "AXStaticText":
             st_clean = _raw_el_static_text(raw_el)
-            if st_clean and st_clean not in raw_static_texts:
+            if st_clean and st_clean not in raw_static_texts_seen:
+                raw_static_texts_seen.add(st_clean)
                 raw_static_texts.append(st_clean)
 
     containers: dict[tuple[str, int], dict[str, Any]] = {
@@ -2658,17 +2860,23 @@ def extract_window_observation(
                 out_cks.append(ck)
         return out_cks
 
+    _parent_chain_cache: dict[int, tuple[list[tuple[str, int]], set[int], bool, bool]] = {}
+
     def _parent_chain_info(
         el_map: Mapping[str, Any],
     ) -> tuple[list[tuple[str, int]], set[int], bool, bool]:
+        el_p_start = el_map.get("parent_index")
+        if type(el_p_start) is int and el_p_start in _parent_chain_cache:
+            c_cks, c_ids, c_nr, c_nt = _parent_chain_cache[el_p_start]
+            return list(c_cks), set(c_ids), c_nr, c_nt
         seen_p: set[int] = set()
-        curr_p = el_map.get("parent_index")
+        curr_p = el_p_start
         all_p_ids: set[int] = set()
         has_non_root_p = False
         in_toolbar_p = False
         has_nontoolbar_cont_p = False
         rev_ckeys: list[tuple[str, int]] = []
-        while isinstance(curr_p, int) and not isinstance(curr_p, bool) and curr_p not in seen_p:
+        while type(curr_p) is int and curr_p not in seen_p:
             seen_p.add(curr_p)
             all_p_ids.add(curr_p)
             p_el = by_index.get(curr_p)
@@ -2712,12 +2920,12 @@ def extract_window_observation(
             for m_ck in reversed(md_p_cks):
                 rev_ckeys.append(m_ck)
             curr_p = p_el.get("parent_index")
-        return (
-            _dedup_ckeys(list(reversed(rev_ckeys))),
-            all_p_ids,
-            has_non_root_p,
-            bool(has_nontoolbar_cont_p and not in_toolbar_p),
-        )
+        res_cks = _dedup_ckeys(list(reversed(rev_ckeys)))
+        res_nt = bool(has_nontoolbar_cont_p and not in_toolbar_p)
+        if type(el_p_start) is int:
+            _parent_chain_cache[el_p_start] = (res_cks, all_p_ids, has_non_root_p, res_nt)
+            return list(res_cks), set(all_p_ids), has_non_root_p, res_nt
+        return res_cks, all_p_ids, has_non_root_p, res_nt
 
     el_anc_ckeys: dict[int, list[tuple[str, int]]] = {
         k: list(v) for k, v in md_struct["anc_ckeys_by_el"].items()
@@ -2846,12 +3054,18 @@ def extract_window_observation(
         el_anc_ckeys[idx_e] = _dedup_ckeys(expanded_el)
 
     static_records: list[dict[str, Any]] = list(base_md_static_records)
+    static_by_idx_text: dict[tuple[int, str], dict[str, Any]] = {}
+    unindexed_static_by_text: dict[str, list[dict[str, Any]]] = {}
     for s_rec in static_records:
         exp_st: list[tuple[str, int]] = []
         for ak in s_rec["anc_ckeys"]:
             if ak in containers:
                 exp_st.extend(containers[ak]["anc_ckeys"])
         s_rec["anc_ckeys"] = _dedup_ckeys(exp_st)
+        if s_rec["elem_idx"] is not None:
+            static_by_idx_text.setdefault((s_rec["elem_idx"], s_rec["text"]), s_rec)
+        else:
+            unindexed_static_by_text.setdefault(s_rec["text"], []).append(s_rec)
 
     has_any_hierarchy_ctx = bool(tree_md.strip() or containers)
     for raw_el in raw_elements:
@@ -2896,23 +3110,21 @@ def extract_window_observation(
             )
             matched_existing = False
             if st_idx_int is not None:
-                for s_rec in static_records:
-                    if s_rec["elem_idx"] == st_idx_int and s_rec["text"] == st_clean:
-                        s_rec["anc_ckeys"] = _dedup_ckeys(s_rec["anc_ckeys"] + p_ckeys)
-                        s_rec["all_anc_ids"].update(p_all_ids)
-                        s_rec["has_non_root_anc"] = bool(s_rec["has_non_root_anc"] or p_has_non_root)
-                        s_rec["proven_top_level"] = bool(
-                            (s_rec.get("proven_top_level", False) or proven_raw_top)
-                            and not s_rec["has_non_root_anc"]
-                            and not s_rec["anc_ckeys"]
-                        )
-                        matched_existing = True
-                        break
+                existing_sr = static_by_idx_text.get((st_idx_int, st_clean))
+                if existing_sr is not None:
+                    existing_sr["anc_ckeys"] = _dedup_ckeys(existing_sr["anc_ckeys"] + p_ckeys)
+                    existing_sr["all_anc_ids"].update(p_all_ids)
+                    existing_sr["has_non_root_anc"] = bool(existing_sr["has_non_root_anc"] or p_has_non_root)
+                    existing_sr["proven_top_level"] = bool(
+                        (existing_sr.get("proven_top_level", False) or proven_raw_top)
+                        and not existing_sr["has_non_root_anc"]
+                        and not existing_sr["anc_ckeys"]
+                    )
+                    matched_existing = True
                 if not matched_existing:
                     unindexed_matches = [
-                        s_rec
-                        for s_rec in static_records
-                        if s_rec["elem_idx"] is None and s_rec["text"] == st_clean
+                        sr for sr in (unindexed_static_by_text.get(st_clean) or [])
+                        if sr["elem_idx"] is None
                     ]
                     chosen_rec: dict[str, Any] | None = None
                     if p_ckeys:
@@ -2937,12 +3149,12 @@ def extract_window_observation(
                             and not chosen_rec["has_non_root_anc"]
                             and not chosen_rec["anc_ckeys"]
                         )
+                        static_by_idx_text.setdefault((st_idx_int, st_clean), chosen_rec)
                         matched_existing = True
             else:
-                for s_rec in static_records:
+                for s_rec in (unindexed_static_by_text.get(st_clean) or []):
                     if (
                         s_rec["elem_idx"] is None
-                        and s_rec["text"] == st_clean
                         and s_rec["anc_ckeys"] == p_ckeys
                         and s_rec["has_non_root_anc"] == p_has_non_root
                     ):
@@ -2955,16 +3167,19 @@ def extract_window_observation(
                         matched_existing = True
                         break
             if not matched_existing:
-                static_records.append(
-                    {
-                        "text": st_clean,
-                        "elem_idx": st_idx_int,
-                        "anc_ckeys": p_ckeys,
-                        "all_anc_ids": p_all_ids,
-                        "has_non_root_anc": p_has_non_root,
-                        "proven_top_level": proven_raw_top,
-                    }
-                )
+                new_sr = {
+                    "text": st_clean,
+                    "elem_idx": st_idx_int,
+                    "anc_ckeys": p_ckeys,
+                    "all_anc_ids": p_all_ids,
+                    "has_non_root_anc": p_has_non_root,
+                    "proven_top_level": proven_raw_top,
+                }
+                static_records.append(new_sr)
+                if st_idx_int is not None:
+                    static_by_idx_text.setdefault((st_idx_int, st_clean), new_sr)
+                else:
+                    unindexed_static_by_text.setdefault(st_clean, []).append(new_sr)
 
     win_root_label = ""
     for raw_el in raw_elements:
@@ -3207,7 +3422,9 @@ def extract_window_observation(
             continue
         if is_secure:
             window_secure_control_ids.add(idx)
-        depth, in_toolbar = _element_depth_and_toolbar(idx, el, by_index, md_depth, md_toolbar_ids)
+        depth, in_toolbar = _element_depth_and_toolbar(
+            idx, el, by_index, md_depth, md_toolbar_ids, root_indices=window_root_ids
+        )
         if in_toolbar and role in TEXT_INPUT_AX_ROLES and not label and not synth_label and not is_secure:
             synth_label = "Search"
 
@@ -3243,9 +3460,7 @@ def extract_window_observation(
         else:
             display_label = eff_label or (value if not is_text_input else "") or role
         raw_label_val = eff_label or (value if not is_text_input else "")
-        is_open_and_fill_ctrl = is_1password_ctx and bool(
-            re.search(r"\b(?:open\s+and\s+fill|autofill)\b", display_label, re.IGNORECASE)
-        )
+        is_open_and_fill_ctrl = is_1password_ctx and bool(_OPEN_AND_FILL_RE.search(display_label))
         priority_tier = 0 if (in_toolbar or is_open_and_fill_ctrl) else sidebar_secondary_ids.get(idx, 1)
 
         el_segs = container_segments_by_el.get(idx) or []
@@ -3503,12 +3718,13 @@ def extract_window_observation(
         static_texts = all_clean_static_texts
     else:
         scoped_st: list[str] = []
+        scoped_st_seen: set[str] = set()
         for s_rec in static_records:
             st_txt = s_rec["text"]
             st_elem_idx = s_rec["elem_idx"]
             if (
                 not st_txt
-                or st_txt in scoped_st
+                or st_txt in scoped_st_seen
                 or (st_elem_idx is not None and st_elem_idx in all_secure_ids)
                 or _contains_secret_or_mask(st_txt, all_secret_values)
             ):
@@ -3526,9 +3742,11 @@ def extract_window_observation(
                     or ("el", root_element_index) in s_rec["anc_ckeys"]
                 )
                 if is_top_level_st or (in_reg and in_root):
+                    scoped_st_seen.add(st_txt)
                     scoped_st.append(st_txt)
             elif skeleton:
                 if is_top_level_st:
+                    scoped_st_seen.add(st_txt)
                     scoped_st.append(st_txt)
         static_texts = scoped_st
 
@@ -4564,6 +4782,84 @@ def check_postcondition(
     return state_changed, True, "expected_postcondition_verified"
 
 
+def _compute_state_diff(
+    pre_obs: Mapping[str, Any],
+    post_obs: Mapping[str, Any],
+    *,
+    is_browser: bool = False,
+) -> dict[str, Any]:
+    """Compute a compact, secret-safe semantic diff between pre and post observations."""
+    pre_texts = [str(t) for t in (pre_obs.get("static_texts") or [])]
+    post_texts = [str(t) for t in (post_obs.get("static_texts") or [])]
+    pre_set = set(pre_texts)
+    post_set = set(post_texts)
+    added_texts = [t for t in post_texts if t not in pre_set][:24]
+    removed_texts = [t for t in pre_texts if t not in post_set][:24]
+
+    pre_els_raw = pre_obs.get("all_elements") if "all_elements" in pre_obs else (pre_obs.get("elements") or [])
+    post_els_raw = post_obs.get("all_elements") if "all_elements" in post_obs else (post_obs.get("elements") or [])
+    key_field = "ref" if is_browser else "element_index"
+    pre_sec = set(pre_obs.get("secure_refs" if is_browser else "secure_element_ids") or ())
+    post_sec = set(post_obs.get("secure_refs" if is_browser else "secure_element_ids") or ())
+
+    pre_map: dict[Any, Mapping[str, Any]] = {}
+    for e in pre_els_raw:
+        if isinstance(e, Mapping) and e.get(key_field) is not None:
+            pre_map[e[key_field]] = e
+    post_map: dict[Any, Mapping[str, Any]] = {}
+    for e in post_els_raw:
+        if isinstance(e, Mapping) and e.get(key_field) is not None:
+            post_map[e[key_field]] = e
+
+    changed_elements: list[dict[str, Any]] = []
+    for ek, post_e in post_map.items():
+        if ek in pre_sec or ek in post_sec:
+            continue
+        if "secure" in str(post_e.get("state") or ""):
+            continue
+        pre_e = pre_map.get(ek)
+        if pre_e is None or "secure" in str(pre_e.get("state") or ""):
+            continue
+        pre_val = pre_e.get("value")
+        post_val = post_e.get("value")
+        pre_lbl = pre_e.get("label")
+        post_lbl = post_e.get("label")
+        pre_st = pre_e.get("state")
+        post_st = post_e.get("state")
+        if pre_val != post_val or pre_lbl != post_lbl or pre_st != post_st:
+            entry: dict[str, Any] = {
+                key_field: ek,
+                "role": post_e.get("role"),
+                "label": post_lbl,
+            }
+            if pre_val != post_val:
+                entry["before_value"] = pre_val
+                entry["after_value"] = post_val
+            if pre_lbl != post_lbl:
+                entry["before_label"] = pre_lbl
+            if pre_st != post_st:
+                entry["before_state"] = pre_st
+                entry["after_state"] = post_st
+            changed_elements.append(entry)
+            if len(changed_elements) >= 16:
+                break
+
+    added_els = sum(1 for ek in post_map if ek not in pre_map)
+    removed_els = sum(1 for ek in pre_map if ek not in post_map)
+    diff: dict[str, Any] = {
+        "added_static_texts": added_texts,
+        "removed_static_texts": removed_texts,
+        "changed_elements": changed_elements,
+        "added_elements_count": added_els,
+        "removed_elements_count": removed_els,
+    }
+    if is_browser:
+        pre_url = str(pre_obs.get("url") or "")
+        post_url = str(post_obs.get("url") or "")
+        diff["url_changed"] = pre_url != post_url
+    return diff
+
+
 def _obs_state_signature(obs: Mapping[str, Any]) -> tuple[Any, ...]:
     static_texts = tuple(obs.get("static_texts") or [])
     source_els = obs.get("all_elements") if "all_elements" in obs else (obs.get("elements") or [])
@@ -4897,10 +5193,7 @@ def extract_browser_observation(
     outline_values: dict[tuple[str, str], str] = {}
     if isinstance(outline, str):
         for line in outline.splitlines():
-            m_out = re.match(
-                r'^\s*-\s*([a-zA-Z0-9_-]+)\s+"([^"]+)":\s*(.+?)(?:\s+\[[^\]]*\])?\s*$',
-                line,
-            )
+            m_out = _BROWSER_OUTLINE_LINE_RE.match(line)
             if m_out:
                 o_role = m_out.group(1).strip().lower()
                 o_label = m_out.group(2).replace("\u200e", "").strip()
@@ -4976,6 +5269,7 @@ def extract_browser_observation(
         elements.append(el_entry)
 
     static_texts: list[str] = []
+    static_texts_seen: set[str] = set()
 
     def _add_static_text(candidate_txt: Any) -> None:
         if not isinstance(candidate_txt, str):
@@ -4983,7 +5277,8 @@ def extract_browser_observation(
         cleaned = candidate_txt.replace("\u200e", "").strip()
         if not cleaned or _BULLET_MASK_RE.search(cleaned):
             return
-        if cleaned not in static_texts:
+        if cleaned not in static_texts_seen:
+            static_texts_seen.add(cleaned)
             static_texts.append(cleaned)
 
     if title:
@@ -5387,6 +5682,22 @@ def _mutate_target_state_file(state_path: str, mutator: Callable[[dict[str, Any]
             pass
 
 
+def _classify_driver_error_category(exc: BaseException) -> str:
+    """Return a crisp, structured error category for driver observation/dispatch/verification failures."""
+    if isinstance(exc, TimeoutError):
+        return "driver_timeout"
+    if isinstance(exc, BrokenPipeError):
+        return "driver_closed"
+    msg = str(exc).lower()
+    if "timed out" in msg or "timeout" in msg or "deadline" in msg:
+        return "driver_timeout"
+    if "exited" in msg or "stdin closed" in msg or "broken pipe" in msg:
+        return "driver_closed"
+    if "invalid json" in msg or "non-object" in msg or "malformed" in msg:
+        return "driver_protocol_error"
+    return "driver_error"
+
+
 class DriverClient:
     """Persistent stdio JSON-RPC client to `cua-driver mcp` for `jev_step` and `jev_batch`."""
 
@@ -5411,6 +5722,8 @@ class DriverClient:
         self._cancel_event_provider: Callable[[], threading.Event | None] | None = None
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
+        self._read_sel: selectors.BaseSelector | None = None
+        self._write_sel: selectors.BaseSelector | None = None
         self._rx_buf = bytearray()
         self._next_id = 0
 
@@ -5425,6 +5738,14 @@ class DriverClient:
         self.supports_set_window_frame = False
         self.driver_version = None
         self._rx_buf.clear()
+        for sel_attr in ("_read_sel", "_write_sel"):
+            sel_obj = getattr(self, sel_attr, None)
+            setattr(self, sel_attr, None)
+            if sel_obj is not None:
+                try:
+                    sel_obj.close()
+                except Exception:
+                    pass
         if proc is not None:
             try:
                 if proc.stdin:
@@ -5438,11 +5759,11 @@ class DriverClient:
                 pass
             try:
                 proc.terminate()
-                proc.wait(timeout=0.5)
+                proc.wait(timeout=0.15)
             except Exception:
                 try:
                     proc.kill()
-                    proc.wait(timeout=0.5)
+                    proc.wait(timeout=0.35)
                 except Exception:
                     pass
 
@@ -5450,19 +5771,23 @@ class DriverClient:
         view = memoryview(data)
         sent = 0
         while sent < len(view):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._reset_unlocked()
-                raise TimeoutError(f"cua-driver mcp write timed out after {self.timeout_ms} ms during {method}")
-            with selectors.DefaultSelector() as sel:
-                sel.register(fd, selectors.EVENT_WRITE)
-                ready = sel.select(timeout=remaining)
-            if not ready:
-                self._reset_unlocked()
-                raise TimeoutError(f"cua-driver mcp write timed out after {self.timeout_ms} ms during {method}")
             try:
                 written = os.write(fd, view[sent:])
             except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._reset_unlocked()
+                    raise TimeoutError(f"cua-driver mcp write timed out after {self.timeout_ms} ms during {method}")
+                sel = self._write_sel
+                if sel is not None:
+                    ready = sel.select(timeout=remaining)
+                else:
+                    with selectors.DefaultSelector() as tmp_sel:
+                        tmp_sel.register(fd, selectors.EVENT_WRITE)
+                        ready = tmp_sel.select(timeout=remaining)
+                if not ready:
+                    self._reset_unlocked()
+                    raise TimeoutError(f"cua-driver mcp write timed out after {self.timeout_ms} ms during {method}")
                 continue
             except OSError as exc:
                 self._reset_unlocked()
@@ -5505,6 +5830,12 @@ class DriverClient:
         os.set_blocking(proc.stdin.fileno(), False)
         os.set_blocking(proc.stdout.fileno(), False)
         self._proc = proc
+        read_sel = selectors.DefaultSelector()
+        read_sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
+        self._read_sel = read_sel
+        write_sel = selectors.DefaultSelector()
+        write_sel.register(proc.stdin.fileno(), selectors.EVENT_WRITE)
+        self._write_sel = write_sel
         self._next_id = 0
         init_timeout = max(1.0, self.timeout_ms / 1000.0)
         if max_timeout_s is not None:
@@ -5644,15 +5975,33 @@ class DriverClient:
                 del self._rx_buf[: nl_pos + 1]
                 return raw_line.decode("utf-8", errors="replace")
 
+            try:
+                chunk = os.read(fd, 65_536)
+            except BlockingIOError:
+                chunk = None
+            except OSError as exc:
+                self._reset_unlocked()
+                raise RuntimeError(f"cua-driver mcp stdout read failed during {method}: {exc}") from exc
+            if chunk is not None:
+                if not chunk:
+                    self._reset_unlocked()
+                    raise RuntimeError(f"cua-driver mcp exited during {method}")
+                self._rx_buf.extend(chunk)
+                continue
+
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._reset_unlocked()
                 raise TimeoutError(f"cua-driver mcp timed out after {self.timeout_ms} ms during {method}")
 
             slice_timeout = min(remaining, 0.05) if cancel_event is not None else remaining
-            with selectors.DefaultSelector() as sel:
-                sel.register(fd, selectors.EVENT_READ)
+            sel = self._read_sel
+            if sel is not None:
                 ready = sel.select(timeout=slice_timeout)
+            else:
+                with selectors.DefaultSelector() as tmp_sel:
+                    tmp_sel.register(fd, selectors.EVENT_READ)
+                    ready = tmp_sel.select(timeout=slice_timeout)
             if not ready:
                 if cancel_event is not None and cancel_event.is_set():
                     if active_req_id is not None:
@@ -5669,18 +6018,6 @@ class DriverClient:
                     self._reset_unlocked()
                     raise TimeoutError(f"cua-driver mcp timed out after {self.timeout_ms} ms during {method}")
                 continue
-
-            try:
-                chunk = os.read(fd, 65_536)
-            except BlockingIOError:
-                continue
-            except OSError as exc:
-                self._reset_unlocked()
-                raise RuntimeError(f"cua-driver mcp stdout read failed during {method}: {exc}") from exc
-            if not chunk:
-                self._reset_unlocked()
-                raise RuntimeError(f"cua-driver mcp exited during {method}")
-            self._rx_buf.extend(chunk)
 
     def _request_unlocked(
         self,
@@ -6037,6 +6374,16 @@ TOOLS = [
                     "type": "boolean",
                     "description": "When true, queries same-PID windows before and after dispatch to discover newly opened modals/dialogs.",
                 },
+                "auto_recover_stale": {
+                    "type": "boolean",
+                    "description": "When true (default in v2 unless expected_snapshot_id/expected_ui_tree_revision is pinned), deterministically re-observes and re-grounds once on pre-delivery stale_revision/stale_snapshot refusals.",
+                },
+                "max_stale_retries": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2,
+                    "description": "Maximum bounded pre-delivery stale recovery attempts (0..2; default 1 in v2).",
+                },
                 "candidates": {
                     "type": "array",
                     "description": (
@@ -6123,8 +6470,67 @@ TOOLS = [
                     "minimum": MIN_WAIT_TIMEOUT_MS,
                     "maximum": MAX_WAIT_TIMEOUT_MS,
                 },
+                "auto_recover_stale": {
+                    "type": "boolean",
+                    "description": "When true (default in v2 unless expected_snapshot_id is pinned), deterministically re-observes and re-binds DOM ref once on pre-delivery stale_snapshot/stale_ref refusals.",
+                },
+                "max_stale_retries": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2,
+                },
                 "candidates": {"type": "array", "items": {"type": "object"}},
                 "expected_postcondition": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "jev_browser_batch",
+        "description": (
+            "Execute a guarded multi-step browser batch (1..16 steps) on an explicit isolated loopback browser "
+            "(target_id, tab_id) with observation chaining (chain_observations=true + allow_interstep_drift=true), "
+            "per-step expected_postcondition verification, and immediate halt without replay on failure."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["steps"],
+            "properties": {
+                "target_id": {"type": "string"},
+                "tab_id": {"type": "string"},
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": MIN_BATCH_TIMEOUT_MS,
+                    "maximum": MAX_BATCH_TIMEOUT_MS,
+                },
+                "expected_snapshot_id": {"type": "string"},
+                "allow_interstep_drift": {"type": "boolean"},
+                "chain_observations": {"type": "boolean"},
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH_STEPS,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["goal", "expected_postcondition"],
+                        "properties": {
+                            "goal": {"type": "string"},
+                            "value": {"type": "string"},
+                            "mode": {"type": "string", "enum": ["jev", "deterministic"]},
+                            "wait_timeout_ms": {
+                                "type": "integer",
+                                "minimum": MIN_WAIT_TIMEOUT_MS,
+                                "maximum": MAX_WAIT_TIMEOUT_MS,
+                            },
+                            "expected_snapshot_id": {"type": "string"},
+                            "auto_recover_stale": {"type": "boolean"},
+                            "max_stale_retries": {"type": "integer", "minimum": 0, "maximum": 2},
+                            "candidates": {"type": "array", "items": {"type": "object"}},
+                            "expected_postcondition": {"type": "object"},
+                        },
+                    },
+                },
             },
         },
     },
@@ -6255,19 +6661,201 @@ def _build_rerank_goal(goal: str, suffix: str) -> str:
     return f"{trimmed}{suffix}" if trimmed else goal[:MAX_GOAL_CHARS]
 
 
+def _render_compact_ax_elements(elements: list[Any]) -> list[str]:
+    """Render AX elements in Codex-style grouped one-line-per-element notation for compact LLM context."""
+    lines: list[str] = []
+    last_group: str | None = None
+    for el in elements:
+        if not isinstance(el, Mapping):
+            continue
+        cpath = str(el.get("container_path") or "").strip()
+        in_tb = bool(el.get("in_toolbar"))
+        group_hdr = f"{cpath} (toolbar)" if (cpath and in_tb) else (cpath or ("toolbar" if in_tb else ""))
+        if group_hdr and group_hdr != last_group:
+            lines.append(f"@{group_hdr}")
+            last_group = group_hdr
+        elif not group_hdr and last_group is not None:
+            last_group = None
+        prefix = "  " if group_hdr else ""
+        idx = el.get("ref") if el.get("ref") is not None else el.get("element_index")
+        role = str(el.get("role") or "")
+        lbl = str(el.get("label") or "")
+        parts = [f"{prefix}[{idx}] {role}"]
+        if lbl and lbl != role:
+            parts.append(json.dumps(lbl, ensure_ascii=False))
+        val = el.get("value")
+        if val is not None and val != "":
+            parts.append(f"={json.dumps(str(val)[:80], ensure_ascii=False)}")
+        st = str(el.get("state") or "")
+        if st and st != "enabled":
+            parts.append(f"({st})")
+        acts = el.get("supported_actions")
+        if isinstance(acts, list) and acts and acts != ["click"]:
+            parts.append("[" + ",".join(str(a) for a in acts) + "]")
+        lines.append(" ".join(parts))
+    return lines
+
+
+def _compact_payload_for_text(
+    payload: Mapping[str, Any],
+    *,
+    elements_rendered_above: bool = False,
+    post_texts_rendered_above: bool = False,
+    header_keys_rendered: set[str] | None = None,
+) -> dict[str, Any]:
+    """Build a compact, token-efficient JSON view for MCP text output while structuredContent stays lossless."""
+    out: dict[str, Any] = {}
+    has_completed_steps = isinstance(payload.get("completed_steps"), list)
+    selected_id = payload.get("selected_id")
+    skip_hdr = header_keys_rendered or set()
+    for k, v in payload.items():
+        if v is None and k not in {"selected_id", "failed_step", "pre_snapshot_id", "post_snapshot_id"}:
+            continue
+        if k in {"schema", "sdk_identity", "requested_model"} or k in skip_hdr:
+            continue
+        if k == "elements" and elements_rendered_above:
+            continue
+        if k == "post_static_texts" and post_texts_rendered_above:
+            continue
+        if k == "steps" and has_completed_steps:
+            continue
+        if isinstance(v, list) and not v and k in {
+            "discovered_windows",
+            "newly_opened_windows",
+            "drill_regions",
+            "active_surfaces",
+            "post_active_surfaces",
+            "remaining_steps",
+        }:
+            continue
+        if isinstance(v, bool) and v is False and k in {
+            "uncertain_side_effect",
+            "auto_drilled",
+            "stale_recovered",
+            "reranked",
+            "point_fallback_used",
+            "skeleton",
+            "query_incomplete",
+            "post_query_incomplete",
+            "visual_fallback_recommended",
+            "post_visual_fallback_recommended",
+            "is_diff",
+            "diff_fallback_used",
+        }:
+            continue
+        if k == "stale_recovery_attempts" and v == 0:
+            continue
+        if k == "probabilities" and isinstance(v, Mapping):
+            conf = payload.get("confidence")
+            if isinstance(conf, (int, float)) and not isinstance(conf, bool) and float(conf) >= 0.90 and len(v) > 3:
+                continue
+            if len(v) > 6:
+                top_items = sorted(v.items(), key=lambda kv: float(kv[1]), reverse=True)[:4]
+                compact_probs: dict[str, Any] = {pk: round(float(pv), 4) for pk, pv in top_items}
+                for keep_k in (selected_id, "reobserve", "abstain"):
+                    if isinstance(keep_k, str) and keep_k in v and keep_k not in compact_probs:
+                        compact_probs[keep_k] = round(float(v[keep_k]), 4)
+                out[k] = compact_probs
+                continue
+        if k == "elements" and isinstance(v, list):
+            compact_els: list[dict[str, Any]] = []
+            for el in v:
+                if not isinstance(el, Mapping):
+                    continue
+                cel: dict[str, Any] = {}
+                for ek, ev in el.items():
+                    if ek in {"priority_tier", "can_click", "can_auto_click"}:
+                        continue
+                    if ek == "raw_label" and ev == el.get("label"):
+                        continue
+                    if ek == "in_toolbar" and ev is False:
+                        continue
+                    if ek == "enabled" and ev is True:
+                        continue
+                    if ek == "state" and ev == "enabled":
+                        continue
+                    if ek == "supported_actions" and ev == ["click"]:
+                        continue
+                    cel[ek] = ev
+                compact_els.append(cel)
+            out[k] = compact_els
+            continue
+        if k == "pre_static_texts" and isinstance(v, list) and "post_static_texts" in payload:
+            post_st = payload.get("post_static_texts")
+            if isinstance(post_st, list) and (v == post_st or isinstance(payload.get("state_diff"), Mapping)):
+                continue
+        if k in {"post_static_texts", "static_texts"} and isinstance(v, list) and len(v) > 20:
+            out[k] = v[:16] + [f"...(+{len(v) - 16} more)"]
+            continue
+        if k == "completed_steps" and isinstance(v, list):
+            compact_steps: list[dict[str, Any]] = []
+            for st in v:
+                if not isinstance(st, Mapping):
+                    continue
+                cst: dict[str, Any] = {}
+                for sk, sv in st.items():
+                    if sv is None:
+                        continue
+                    if sk in {
+                        "pre_static_texts",
+                        "sdk_identity",
+                        "requested_model",
+                        "returned_model",
+                        "dispatched_arguments",
+                        "timings_ms",
+                        "verification_outcome",
+                        "delivery",
+                        "retry",
+                        "uncertain_side_effect",
+                        "action_dispatched",
+                        "verified",
+                        "reranked",
+                        "auto_drilled",
+                    }:
+                        continue
+                    if sk == "mode" and sv == "jev":
+                        continue
+                    if sk == "verify_polls" and sv == 1:
+                        continue
+                    if sk == "stale_recovered" and sv is False:
+                        continue
+                    if sk == "reason" and sv == "expected_postcondition_verified":
+                        continue
+                    if sk == "post_static_texts" and isinstance(sv, list):
+                        if isinstance(st.get("state_diff"), Mapping):
+                            continue
+                        if len(sv) > 6:
+                            sv = sv[:4] + [f"...(+{len(sv) - 4})"]
+                    if sk == "state_diff" and isinstance(sv, Mapping):
+                        sv = {dk: dv for dk, dv in sv.items() if dv}
+                        if not sv:
+                            continue
+                    cst[sk] = sv
+                compact_steps.append(cst)
+            out[k] = compact_steps
+            continue
+        out[k] = v
+    return out
+
+
 def _format_tool_result(payload: Mapping[str, Any], is_error: bool = False) -> dict[str, Any]:
+    header_keys: set[str] = {"status"}
     summary_lines = [
         f"schema={payload.get('schema')} status={payload.get('status', payload.get('kind', 'ok'))}"
     ]
     if "verification_outcome" in payload:
         summary_lines[0] += f" verification_outcome={payload.get('verification_outcome')}"
+        header_keys.add("verification_outcome")
     if "delivery" in payload or "retry" in payload:
         summary_lines[0] += f" delivery={payload.get('delivery')} retry={payload.get('retry')}"
+        header_keys.update({"delivery", "retry"})
     if "selected_id" in payload and payload.get("selected_id"):
         summary_lines.append(
             f"selected_id={payload.get('selected_id')} model={payload.get('returned_model')} "
             f"confidence={payload.get('confidence')}"
         )
+        header_keys.update({"selected_id", "returned_model", "confidence"})
+    post_texts_rendered_above = False
     if "pre_snapshot_id" in payload or "post_snapshot_id" in payload:
         rev_part = ""
         if payload.get("pre_ui_tree_revision") is not None or payload.get("post_ui_tree_revision") is not None:
@@ -6275,10 +6863,30 @@ def _format_tool_result(payload: Mapping[str, Any], is_error: bool = False) -> d
                 f" pre_ui_tree_revision={payload.get('pre_ui_tree_revision')}"
                 f" post_ui_tree_revision={payload.get('post_ui_tree_revision')}"
             )
+            header_keys.update({"pre_ui_tree_revision", "post_ui_tree_revision"})
+        post_st_raw = payload.get("post_static_texts", [])
+        post_st_preview = (
+            post_st_raw[:12] + [f"...(+{len(post_st_raw) - 12})"]
+            if isinstance(post_st_raw, list) and len(post_st_raw) > 12
+            else post_st_raw
+        )
         summary_lines.append(
             f"pre_snapshot_id={payload.get('pre_snapshot_id')} post_snapshot_id={payload.get('post_snapshot_id')}{rev_part} "
-            f"verified={payload.get('verified')} post_static_texts={json.dumps(payload.get('post_static_texts', []), ensure_ascii=False)}"
+            f"verified={payload.get('verified')} post_static_texts={json.dumps(post_st_preview, ensure_ascii=False, separators=(',', ':'))}"
         )
+        header_keys.update({"pre_snapshot_id", "post_snapshot_id", "verified"})
+        post_texts_rendered_above = True
+    if isinstance(payload.get("state_diff"), Mapping):
+        sd = payload["state_diff"]
+        diff_parts: list[str] = []
+        if sd.get("added_static_texts"):
+            diff_parts.append(f"+texts={json.dumps(sd['added_static_texts'][:6], ensure_ascii=False, separators=(',', ':'))}")
+        if sd.get("removed_static_texts"):
+            diff_parts.append(f"-texts={json.dumps(sd['removed_static_texts'][:6], ensure_ascii=False, separators=(',', ':'))}")
+        if sd.get("changed_elements"):
+            diff_parts.append(f"changed_elements={len(sd['changed_elements'])}")
+        if diff_parts:
+            summary_lines.append("state_diff: " + " ".join(diff_parts))
     if "total_actionable_elements" in payload:
         obs_line = (
             f"total_actionable_elements={payload.get('total_actionable_elements')} "
@@ -6286,6 +6894,12 @@ def _format_tool_result(payload: Mapping[str, Any], is_error: bool = False) -> d
             f"omitted_candidates_count={payload.get('omitted_candidates_count')} "
             f"observation_truncated={payload.get('observation_truncated')}"
         )
+        header_keys.update({
+            "total_actionable_elements",
+            "omitted_elements_count",
+            "omitted_candidates_count",
+            "observation_truncated",
+        })
         if "post_observation_truncated" in payload:
             obs_line += (
                 f" post_total_actionable_elements={payload.get('post_total_actionable_elements')} "
@@ -6293,15 +6907,34 @@ def _format_tool_result(payload: Mapping[str, Any], is_error: bool = False) -> d
                 f"post_omitted_candidates_count={payload.get('post_omitted_candidates_count')} "
                 f"post_observation_truncated={payload.get('post_observation_truncated')}"
             )
+            header_keys.update({
+                "post_total_actionable_elements",
+                "post_omitted_elements_count",
+                "post_omitted_candidates_count",
+                "post_observation_truncated",
+            })
         summary_lines.append(obs_line)
     if "completed_count" in payload and "total_steps" in payload:
         summary_lines.append(
             f"completed={payload.get('completed_count')}/{payload.get('total_steps')} "
             f"verified={payload.get('verified')}"
         )
+        header_keys.update({"completed_count", "total_steps", "verified"})
     if "timings_ms" in payload:
-        summary_lines.append(f"timings_ms={json.dumps(payload['timings_ms'], sort_keys=True)}")
-    summary_lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
+        summary_lines.append(f"timings_ms={json.dumps(payload['timings_ms'], sort_keys=True, separators=(',', ':'))}")
+        header_keys.add("timings_ms")
+    elements_rendered_above = False
+    raw_els = payload.get("elements")
+    if isinstance(raw_els, list) and raw_els:
+        summary_lines.extend(_render_compact_ax_elements(raw_els))
+        elements_rendered_above = True
+    text_payload = _compact_payload_for_text(
+        payload,
+        elements_rendered_above=elements_rendered_above,
+        post_texts_rendered_above=post_texts_rendered_above,
+        header_keys_rendered=header_keys,
+    )
+    summary_lines.append(json.dumps(text_payload, ensure_ascii=False, separators=(",", ":")))
     return {
         "content": [{"type": "text", "text": "\n".join(summary_lines)}],
         "structuredContent": dict(payload),
@@ -7191,6 +7824,7 @@ class JevMcpServer:
                         "schema": "agy_cua.jev_step_v1",
                         "status": "observation_failed",
                         "verification_outcome": "not_executed",
+                        "error_category": _classify_driver_error_category(exc),
                         "reason": str(exc),
                         "pid": pid,
                         "window_id": window_id,
@@ -8073,6 +8707,24 @@ class JevMcpServer:
 
         self._visual_snapshots.pop((pid, window_id), None)
         self._window_token_cache.pop((pid, window_id), None)
+        raw_auto_recover = args.get("auto_recover_stale")
+        auto_recover_enabled = bool(
+            not self.v1_compat
+            and expected_snap is None
+            and expected_rev is None
+            and raw_auto_recover is not False
+            and not (target_el_idx is None and ("x" in driver_args or "y" in driver_args))
+        )
+        raw_max_stale = args.get("max_stale_retries")
+        max_stale_retries = (
+            max(0, min(2, int(raw_max_stale)))
+            if isinstance(raw_max_stale, int) and not isinstance(raw_max_stale, bool)
+            else (1 if auto_recover_enabled else 0)
+        )
+        stale_recovered = False
+        stale_recovery_attempts = 0
+        stale_recovery_strategy: str | None = None
+
         if already_in_target_state is True:
             action_dispatched = False
             dispatch_ms = 0.0
@@ -8080,138 +8732,321 @@ class JevMcpServer:
         else:
             self._check_cancelled()
             action_dispatched = True
-            dispatch_started = time.perf_counter()
-            try:
-                dispatch_res = driver.call_tool(
-                    actual_driver_tool,
-                    driver_args,
-                    timeout_s=dispatch_timeout_s,
-                    deadline_monotonic=_deadline_monotonic,
-                )
-                dispatch_text = "".join(
-                    c.get("text", "") for c in (dispatch_res.get("content") or []) if isinstance(c, Mapping)
-                ).strip()
-                if dispatch_res.get("isError"):
-                    before_send, refusal_code = _classify_driver_dispatch_refusal(dispatch_res)
-                    if before_send:
-                        dispatch_ms = round((time.perf_counter() - dispatch_started) * 1000, 2)
-                        release_if_unowned()
-                        refusal_status = "stale_revision" if refusal_code == "stale_revision" else "dispatch_refused"
-                        payload = _with_delivery(
-                            {
-                                "schema": "agy_cua.jev_step_v1",
-                                "status": refusal_status,
-                                "verification_outcome": "not_executed",
-                                "reason": dispatch_text or f"Driver refused pre-delivery ({refusal_code or 'refused'})",
-                                "refusal_code": refusal_code,
-                                "pid": pid,
-                                "window_id": window_id,
-                                "session_id": self.session_id,
-                                "pre_snapshot_id": pre_obs["snapshot_id"],
-                                "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
-                                **obs_disclosure,
-                                "selected_id": authorized["id"],
-                                "dispatched_tool": authorized["tool"],
-                                "dispatched_arguments": sanitized_args,
-                                "returned_model": decision.get("returned_model"),
-                                "confidence": decision.get("confidence"),
-                                "probabilities": decision.get("probabilities"),
-                                **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
-                                "reranked": reranked,
-                                "auto_drilled": auto_drilled,
-                                "verified": False,
-                                "action_dispatched": False,
-                                "uncertain_side_effect": False,
-                                "timings_ms": {
-                                    "observe_ms": obs_ms,
-                                    "provider_ms": provider_ms,
-                                    "dispatch_ms": dispatch_ms,
-                                    "verify_ms": 0.0,
-                                    "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
+            dispatch_ms = 0.0
+            safe_receipt = ""
+            while True:
+                dispatch_started = time.perf_counter()
+                try:
+                    dispatch_res = driver.call_tool(
+                        actual_driver_tool,
+                        driver_args,
+                        timeout_s=dispatch_timeout_s,
+                        deadline_monotonic=_deadline_monotonic,
+                    )
+                    dispatch_text = "".join(
+                        c.get("text", "") for c in (dispatch_res.get("content") or []) if isinstance(c, Mapping)
+                    ).strip()
+                    if dispatch_res.get("isError"):
+                        before_send, refusal_code = _classify_driver_dispatch_refusal(dispatch_res)
+                        if before_send:
+                            dispatch_ms = round(dispatch_ms + (time.perf_counter() - dispatch_started) * 1000, 2)
+                            can_recover_stale = (
+                                auto_recover_enabled
+                                and refusal_code in STALE_REFUSAL_CODES
+                                and stale_recovery_attempts < max_stale_retries
+                            )
+                            if can_recover_stale:
+                                stale_recovery_attempts += 1
+                                reobs_started = time.perf_counter()
+                                try:
+                                    reobs_args: dict[str, Any] = {
+                                        "pid": pid,
+                                        "window_id": window_id,
+                                        "include_screenshot": False,
+                                        "tree_format": "both",
+                                    }
+                                    if query_val is not None:
+                                        reobs_args["query"] = query_val
+                                    if max_depth_val is not None:
+                                        reobs_args["max_depth"] = max_depth_val
+                                    if max_elements_val is not None:
+                                        reobs_args["max_elements"] = max_elements_val
+                                    elif is_hierarchy_scoped:
+                                        reobs_args["max_elements"] = 2000
+                                    if walk_timeout_ms_val is not None:
+                                        reobs_args["timeout_ms"] = walk_timeout_ms_val
+                                    raw_reobs = self._call_get_window_state(
+                                        driver,
+                                        reobs_args,
+                                        pid=pid,
+                                        window_id=window_id,
+                                        skeleton=skeleton_val,
+                                        region=region_val,
+                                        root_element_index=root_element_index_val,
+                                        allow_cached_root_token=False,
+                                        caller_specified_max_elements=(max_elements_val is not None),
+                                        timeout_s=obs_call_timeout_s(driver, reobs_args.get("timeout_ms")),
+                                        deadline_monotonic=_deadline_monotonic,
+                                    )
+                                    if raw_reobs.get("isError"):
+                                        raise RuntimeError("stale recovery re-observe returned isError=true")
+                                    fresh_obs = extract_window_observation(
+                                        raw_reobs,
+                                        expected_pid=pid,
+                                        expected_window_id=window_id,
+                                        query=query_val,
+                                        previous_observation=None,
+                                        skeleton=skeleton_val,
+                                        region=region_val,
+                                        root_element_index=root_element_index_val,
+                                        max_elements_cap=self.max_elements_cap,
+                                        max_auto_candidates=self.max_auto_candidates,
+                                        enrich_descriptions=not self.v1_compat,
+                                    )
+                                    obs_ms = round(obs_ms + (time.perf_counter() - reobs_started) * 1000, 2)
+                                    self._update_window_token_cache(pid, window_id, fresh_obs)
+                                    self._snapshot_targets[fresh_obs["snapshot_id"]] = (pid, window_id)
+                                except _RequestCancelledError:
+                                    release_if_unowned()
+                                    raise
+                                except Exception:
+                                    obs_ms = round(obs_ms + (time.perf_counter() - reobs_started) * 1000, 2)
+                                    fresh_obs = None
+
+                                recovered_this_attempt = False
+                                if fresh_obs is not None:
+                                    # Tier A: Zero-LLM deterministic element rebind by (role, label, container_path)
+                                    rebound = (
+                                        _rebind_desktop_element(pre_obs, fresh_obs, target_el_idx, authorized["tool"])
+                                        if isinstance(target_el_idx, int)
+                                        else None
+                                    )
+                                    if rebound is not None:
+                                        new_idx, new_el = rebound
+                                        new_auth_args = dict(authorized["arguments"])
+                                        new_auth_args["element_index"] = new_idx
+                                        new_auth_args["snapshot_id"] = fresh_obs["snapshot_id"]
+                                        new_auth_args["element_token"] = f"{fresh_obs['snapshot_id']}:{new_idx}"
+                                        gate_err = _check_commit_safety_gate(
+                                            fresh_obs, str(new_el.get("label") or ""), authorized["tool"], new_auth_args
+                                        )
+                                        if gate_err is None:
+                                            pre_obs = fresh_obs
+                                            target_el_idx = new_idx
+                                            authorized = {
+                                                **authorized,
+                                                "snapshot_id": fresh_obs["snapshot_id"],
+                                                "arguments": new_auth_args,
+                                            }
+                                            driver_args = {
+                                                k: v
+                                                for k, v in new_auth_args.items()
+                                                if k not in {"element_index", "snapshot_id"}
+                                            }
+                                            driver_args["element_token"] = f"{fresh_obs['snapshot_id']}:{new_idx}"
+                                            if authorized["tool"] == "set_value":
+                                                driver_args.pop("delivery_mode", None)
+                                            fresh_rev = fresh_obs.get("ui_tree_revision")
+                                            if (
+                                                actual_driver_tool in UI_TREE_REVISION_TOOLS
+                                                and isinstance(fresh_rev, int)
+                                                and not isinstance(fresh_rev, bool)
+                                                and fresh_rev >= 0
+                                                and getattr(driver, "supports_ui_tree_revision", None) is not False
+                                            ):
+                                                driver_args["ui_tree_revision"] = fresh_rev
+                                            else:
+                                                driver_args.pop("ui_tree_revision", None)
+                                            sanitized_args = {
+                                                k: ("<redacted>" if k in {"text", "value"} else v)
+                                                for k, v in driver_args.items()
+                                            }
+                                            stale_recovered = True
+                                            stale_recovery_strategy = "deterministic_rebind"
+                                            recovered_this_attempt = True
+                                    elif (
+                                        mode == "jev"
+                                        and args.get("candidates") is None
+                                        and self.accounting.calls_used < self.accounting.max_calls
+                                    ):
+                                        # Tier B: Target disappeared (e.g. modal sheet/dialog opened) -> re-select once
+                                        b_cands_r, dec_r, p_ms_r, reranked_r, sel_err_r = _build_and_select_for_obs(
+                                            fresh_obs,
+                                            forbid_drill=True,
+                                        )
+                                        provider_ms = round(float(provider_ms) + float(p_ms_r), 2)
+                                        reranked = bool(reranked or reranked_r)
+                                        if sel_err_r is None and dec_r.get("kind") == "selected":
+                                            try:
+                                                auth_r = authorize_candidate_dispatch(
+                                                    dec_r,
+                                                    b_cands_r,
+                                                    expected_pid=pid,
+                                                    expected_window_id=window_id,
+                                                    current_snapshot_id=fresh_obs["snapshot_id"],
+                                                    valid_element_indices=fresh_obs["indexed_element_ids"],
+                                                    observation=fresh_obs,
+                                                )
+                                                pre_obs = fresh_obs
+                                                bound_candidates = b_cands_r
+                                                decision = dec_r
+                                                authorized = auth_r
+                                                actual_driver_tool = (
+                                                    "click" if authorized["tool"] in {"check", "uncheck"} else authorized["tool"]
+                                                )
+                                                target_el_idx = authorized["arguments"].get("element_index")
+                                                driver_args = {
+                                                    k: v
+                                                    for k, v in authorized["arguments"].items()
+                                                    if k not in {"element_index", "snapshot_id"}
+                                                }
+                                                if target_el_idx is not None:
+                                                    driver_args["element_token"] = f"{fresh_obs['snapshot_id']}:{target_el_idx}"
+                                                if authorized["tool"] == "set_value":
+                                                    driver_args.pop("delivery_mode", None)
+                                                fresh_rev = fresh_obs.get("ui_tree_revision")
+                                                if (
+                                                    actual_driver_tool in UI_TREE_REVISION_TOOLS
+                                                    and isinstance(fresh_rev, int)
+                                                    and not isinstance(fresh_rev, bool)
+                                                    and fresh_rev >= 0
+                                                    and getattr(driver, "supports_ui_tree_revision", None) is not False
+                                                ):
+                                                    driver_args["ui_tree_revision"] = fresh_rev
+                                                sanitized_args = {
+                                                    k: ("<redacted>" if k in {"text", "value"} else v)
+                                                    for k, v in driver_args.items()
+                                                }
+                                                stale_recovered = True
+                                                stale_recovery_strategy = "reselect"
+                                                recovered_this_attempt = True
+                                            except Exception:
+                                                recovered_this_attempt = False
+                                if recovered_this_attempt:
+                                    dispatch_timeout_s = remaining_timeout_s(driver.timeout_ms / 1000.0)
+                                    continue
+
+                            release_if_unowned()
+                            refusal_status = "stale_revision" if refusal_code == "stale_revision" else "dispatch_refused"
+                            payload = _with_delivery(
+                                {
+                                    "schema": "agy_cua.jev_step_v1",
+                                    "status": refusal_status,
+                                    "verification_outcome": "not_executed",
+                                    "reason": dispatch_text or f"Driver refused pre-delivery ({refusal_code or 'refused'})",
+                                    "refusal_code": refusal_code,
+                                    "stale_recovered": False,
+                                    "stale_recovery_attempts": stale_recovery_attempts,
+                                    "pid": pid,
+                                    "window_id": window_id,
+                                    "session_id": self.session_id,
+                                    "pre_snapshot_id": pre_obs["snapshot_id"],
+                                    "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
+                                    **obs_disclosure,
+                                    "selected_id": authorized["id"],
+                                    "dispatched_tool": authorized["tool"],
+                                    "dispatched_arguments": sanitized_args,
+                                    "returned_model": decision.get("returned_model"),
+                                    "confidence": decision.get("confidence"),
+                                    "probabilities": decision.get("probabilities"),
+                                    **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
+                                    "reranked": reranked,
+                                    "auto_drilled": auto_drilled,
+                                    "verified": False,
+                                    "action_dispatched": False,
+                                    "uncertain_side_effect": False,
+                                    "timings_ms": {
+                                        "observe_ms": obs_ms,
+                                        "provider_ms": provider_ms,
+                                        "dispatch_ms": dispatch_ms,
+                                        "verify_ms": 0.0,
+                                        "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
+                                    },
+                                    "accounting": self.accounting.to_dict(),
                                 },
-                                "accounting": self.accounting.to_dict(),
-                            },
-                            delivery="not_sent",
-                            retry="safe",
-                        )
-                        self._record_trace(payload)
-                        return _format_tool_result(payload, is_error=True)
-                    raise RuntimeError(dispatch_text or "Driver tool returned isError=true")
-            except _RequestCancelledError as exc:
-                dispatch_ms = round((time.perf_counter() - dispatch_started) * 1000, 2)
-                self.accounting.uncertain_side_effects += 1
-                self.accounting.halted = True
-                self.accounting.halt_reason = "cancelled_during_dispatch"
-                payload = _with_delivery(
-                    {
-                        "schema": "agy_cua.jev_step_v1",
-                        "status": "cancelled",
-                        "verification_outcome": "outcome_unknown",
-                        "reason": str(exc),
-                        "pid": pid,
-                        "window_id": window_id,
-                        "session_id": self.session_id,
-                        "pre_snapshot_id": pre_obs["snapshot_id"],
-                        "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
-                        "selected_id": authorized["id"],
-                        "dispatched_tool": authorized["tool"],
-                        "dispatched_arguments": sanitized_args,
-                        "verified": False,
-                        "action_dispatched": True,
-                        "uncertain_side_effect": True,
-                        "accounting": self.accounting.to_dict(),
-                    },
-                    delivery="uncertain",
-                    retry="unsafe",
-                )
-                self._record_trace(payload)
-                raise
-            except Exception as exc:
-                dispatch_ms = round((time.perf_counter() - dispatch_started) * 1000, 2)
-                # Retain ambiguous/failed side-effect and halt automatic repetition
-                self.accounting.uncertain_side_effects += 1
-                self.accounting.halted = True
-                self.accounting.halt_reason = "uncertain_dispatch_side_effect"
-                payload = _with_delivery(
-                    {
-                        "schema": "agy_cua.jev_step_v1",
-                        "status": "dispatch_failed",
-                        "verification_outcome": "outcome_unknown",
-                        "reason": str(exc),
-                        "pid": pid,
-                        "window_id": window_id,
-                        "session_id": self.session_id,
-                        "pre_snapshot_id": pre_obs["snapshot_id"],
-                        "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
-                        **obs_disclosure,
-                        "selected_id": authorized["id"],
-                        "dispatched_tool": authorized["tool"],
-                        "dispatched_arguments": sanitized_args,
-                        "returned_model": decision.get("returned_model"),
-                        "confidence": decision.get("confidence"),
-                        "probabilities": decision.get("probabilities"),
-                        **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
-                        "reranked": reranked,
-                        "auto_drilled": auto_drilled,
-                        "verified": False,
-                        "action_dispatched": True,
-                        "uncertain_side_effect": True,
-                        "timings_ms": {
-                            "observe_ms": obs_ms,
-                            "provider_ms": provider_ms,
-                            "dispatch_ms": dispatch_ms,
-                            "verify_ms": 0.0,
-                            "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
+                                delivery="not_sent",
+                                retry="safe",
+                            )
+                            self._record_trace(payload)
+                            return _format_tool_result(payload, is_error=True)
+                        raise RuntimeError(dispatch_text or "Driver tool returned isError=true")
+                    dispatch_ms = round(dispatch_ms + (time.perf_counter() - dispatch_started) * 1000, 2)
+                    safe_receipt = "<redacted>" if authorized["tool"] in {"type_text", "set_value"} else dispatch_text
+                    break
+                except _RequestCancelledError as exc:
+                    dispatch_ms = round(dispatch_ms + (time.perf_counter() - dispatch_started) * 1000, 2)
+                    self.accounting.uncertain_side_effects += 1
+                    self.accounting.halted = True
+                    self.accounting.halt_reason = "cancelled_during_dispatch"
+                    payload = _with_delivery(
+                        {
+                            "schema": "agy_cua.jev_step_v1",
+                            "status": "cancelled",
+                            "verification_outcome": "outcome_unknown",
+                            "reason": str(exc),
+                            "pid": pid,
+                            "window_id": window_id,
+                            "session_id": self.session_id,
+                            "pre_snapshot_id": pre_obs["snapshot_id"],
+                            "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
+                            "selected_id": authorized["id"],
+                            "dispatched_tool": authorized["tool"],
+                            "dispatched_arguments": sanitized_args,
+                            "verified": False,
+                            "action_dispatched": True,
+                            "uncertain_side_effect": True,
+                            "accounting": self.accounting.to_dict(),
                         },
-                        "accounting": self.accounting.to_dict(),
-                    },
-                    delivery="uncertain",
-                    retry="unsafe",
-                )
-                self._record_trace(payload)
-                return _format_tool_result(payload, is_error=True)
-            dispatch_ms = round((time.perf_counter() - dispatch_started) * 1000, 2)
-            safe_receipt = "<redacted>" if authorized["tool"] in {"type_text", "set_value"} else dispatch_text
+                        delivery="uncertain",
+                        retry="unsafe",
+                    )
+                    self._record_trace(payload)
+                    raise
+                except Exception as exc:
+                    dispatch_ms = round(dispatch_ms + (time.perf_counter() - dispatch_started) * 1000, 2)
+                    # Retain ambiguous/failed side-effect and halt automatic repetition
+                    self.accounting.uncertain_side_effects += 1
+                    self.accounting.halted = True
+                    self.accounting.halt_reason = "uncertain_dispatch_side_effect"
+                    payload = _with_delivery(
+                        {
+                            "schema": "agy_cua.jev_step_v1",
+                            "status": "dispatch_failed",
+                            "verification_outcome": "outcome_unknown",
+                            "error_category": _classify_driver_error_category(exc),
+                            "reason": str(exc),
+                            "pid": pid,
+                            "window_id": window_id,
+                            "session_id": self.session_id,
+                            "pre_snapshot_id": pre_obs["snapshot_id"],
+                            "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
+                            **obs_disclosure,
+                            "selected_id": authorized["id"],
+                            "dispatched_tool": authorized["tool"],
+                            "dispatched_arguments": sanitized_args,
+                            "returned_model": decision.get("returned_model"),
+                            "confidence": decision.get("confidence"),
+                            "probabilities": decision.get("probabilities"),
+                            **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
+                            "reranked": reranked,
+                            "auto_drilled": auto_drilled,
+                            "verified": False,
+                            "action_dispatched": True,
+                            "uncertain_side_effect": True,
+                            "timings_ms": {
+                                "observe_ms": obs_ms,
+                                "provider_ms": provider_ms,
+                                "dispatch_ms": dispatch_ms,
+                                "verify_ms": 0.0,
+                                "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
+                            },
+                            "accounting": self.accounting.to_dict(),
+                        },
+                        delivery="uncertain",
+                        retry="unsafe",
+                    )
+                    self._record_trace(payload)
+                    return _format_tool_result(payload, is_error=True)
 
         # Stage 5: Fresh observation & independent postcondition verification
         expected_post = args.get("expected_postcondition")
@@ -8442,11 +9277,13 @@ class JevMcpServer:
                 if _deadline_monotonic is not None:
                     settle_deadline = min(settle_deadline, _deadline_monotonic - 0.05)
                 min_poll_read_s = MIN_OBSERVE_WALK_TIMEOUT_MS / 1000.0
+                _settle_backoff_s = (0.025, 0.045, 0.075, 0.10)
                 while (not post_ok and _is_retryable_postcondition_reason(verify_reason)) or need_cb_poll:
                     rem_settle = settle_deadline - time.monotonic()
                     if rem_settle <= min_poll_read_s + 0.01:
                         break
-                    self._sleep_or_cancel(min(0.10, max(0.01, rem_settle - min_poll_read_s)))
+                    step_delay_s = _settle_backoff_s[min(verify_polls - 1, len(_settle_backoff_s) - 1)]
+                    self._sleep_or_cancel(min(step_delay_s, max(0.01, rem_settle - min_poll_read_s)))
                     if settle_deadline - time.monotonic() < min_poll_read_s:
                         break
                     try:
@@ -8524,6 +9361,7 @@ class JevMcpServer:
                     "schema": "agy_cua.jev_step_v1",
                     "status": "verification_failed",
                     "verification_outcome": "outcome_unknown" if action_dispatched else "not_executed",
+                    "error_category": _classify_driver_error_category(exc),
                     "reason": str(exc),
                     "pid": pid,
                     "window_id": window_id,
@@ -8643,6 +9481,7 @@ class JevMcpServer:
         point_fallback_used = bool(target_el_idx is None and ("x" in driver_args or "y" in driver_args))
         step_delivery = "sent" if action_dispatched else "not_sent"
         step_retry = ("unsafe" if action_dispatched else "safe") if is_err else "not_needed"
+        state_diff = _compute_state_diff(pre_obs, post_obs, is_browser=False)
         payload = _with_delivery(
             {
                 "schema": "agy_cua.jev_step_v1",
@@ -8652,12 +9491,16 @@ class JevMcpServer:
                 "action_dispatched": action_dispatched,
                 "already_in_target_state": already_in_target_state,
                 "auto_drilled": auto_drilled,
+                "stale_recovered": stale_recovered,
+                "stale_recovery_attempts": stale_recovery_attempts,
+                **({"stale_recovery_strategy": stale_recovery_strategy} if stale_recovery_strategy else {}),
                 "point_fallback_used": point_fallback_used,
                 "uncertain_side_effect": False,
                 "verification_reason": verify_reason,
                 "verify_polls": verify_polls,
                 "reranked": reranked,
                 "state_changed": state_changed,
+                "state_diff": state_diff,
                 "pid": pid,
                 "window_id": window_id,
                 "session_id": self.session_id,
@@ -8875,6 +9718,7 @@ class JevMcpServer:
                     {
                         "schema": "agy_cua.jev_observe_v1",
                         "status": "observation_failed",
+                        "error_category": _classify_driver_error_category(exc),
                         "reason": str(exc),
                         "pid": pid,
                         "window_id": window_id,
@@ -9580,7 +10424,14 @@ class JevMcpServer:
             self._record_trace(payload)
             return _format_tool_result(payload, is_error=True)
 
-    def handle_browser_step(self, args: Mapping[str, Any]) -> dict[str, Any]:
+    def handle_browser_step(
+        self,
+        args: Mapping[str, Any],
+        *,
+        _deadline_monotonic: float | None = None,
+        _chained_obs: Mapping[str, Any] | None = None,
+        _out_post_obs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         step_started = time.perf_counter()
         self._check_cancelled()
         if not isinstance(args, Mapping):
@@ -9641,50 +10492,77 @@ class JevMcpServer:
         expected_snap = args.get("expected_snapshot_id")
 
         obs_started = time.perf_counter()
-        try:
-            driver = self._get_driver()
-            raw_pre = driver.call_tool(
-                "get_browser_state",
-                {
-                    "target_id": target_id,
-                    "tab_id": tab_id,
-                    "include_screenshot": False,
-                    "snapshot_format": "semantic_v2",
-                },
-            )
-            if raw_pre.get("isError"):
-                err_txt = "".join(c.get("text", "") for c in (raw_pre.get("content") or []) if isinstance(c, Mapping))
-                raise RuntimeError(err_txt or "get_browser_state returned isError=true")
-            pre_obs = extract_browser_observation(
-                raw_pre,
-                expected_target_id=target_id,
-                expected_tab_id=tab_id,
-                max_elements_cap=self.max_elements_cap,
-                max_auto_candidates=self.max_auto_candidates,
-            )
-        except _RequestCancelledError:
-            raise
-        except Exception as exc:
-            return _format_tool_result(
-                _with_delivery(
+        if _chained_obs is not None:
+            try:
+                driver = self._get_driver()
+                pre_obs = dict(_chained_obs)
+            except Exception as exc:
+                return _format_tool_result(
+                    _with_delivery(
+                        {
+                            "schema": "agy_cua.jev_browser_step_v1",
+                            "status": "observation_failed",
+                            "verification_outcome": "not_executed",
+                            "reason": str(exc),
+                            "target_id": target_id,
+                            "tab_id": tab_id,
+                            "session_id": self.session_id,
+                            "verified": False,
+                            "action_dispatched": False,
+                            "uncertain_side_effect": False,
+                        },
+                        delivery="not_sent",
+                        retry="safe",
+                    ),
+                    is_error=True,
+                )
+            obs_ms = 0.0
+        else:
+            try:
+                driver = self._get_driver()
+                raw_pre = driver.call_tool(
+                    "get_browser_state",
                     {
-                        "schema": "agy_cua.jev_browser_step_v1",
-                        "status": "observation_failed",
-                        "verification_outcome": "not_executed",
-                        "reason": str(exc),
                         "target_id": target_id,
                         "tab_id": tab_id,
-                        "session_id": self.session_id,
-                        "verified": False,
-                        "action_dispatched": False,
-                        "uncertain_side_effect": False,
+                        "include_screenshot": False,
+                        "snapshot_format": "semantic_v2",
                     },
-                    delivery="not_sent",
-                    retry="safe",
-                ),
-                is_error=True,
-            )
-        obs_ms = round((time.perf_counter() - obs_started) * 1000, 2)
+                    deadline_monotonic=_deadline_monotonic,
+                )
+                if raw_pre.get("isError"):
+                    err_txt = "".join(c.get("text", "") for c in (raw_pre.get("content") or []) if isinstance(c, Mapping))
+                    raise RuntimeError(err_txt or "get_browser_state returned isError=true")
+                pre_obs = extract_browser_observation(
+                    raw_pre,
+                    expected_target_id=target_id,
+                    expected_tab_id=tab_id,
+                    max_elements_cap=self.max_elements_cap,
+                    max_auto_candidates=self.max_auto_candidates,
+                )
+            except _RequestCancelledError:
+                raise
+            except Exception as exc:
+                return _format_tool_result(
+                    _with_delivery(
+                        {
+                            "schema": "agy_cua.jev_browser_step_v1",
+                            "status": "observation_failed",
+                            "verification_outcome": "not_executed",
+                            "reason": str(exc),
+                            "target_id": target_id,
+                            "tab_id": tab_id,
+                            "session_id": self.session_id,
+                            "verified": False,
+                            "action_dispatched": False,
+                            "uncertain_side_effect": False,
+                        },
+                        delivery="not_sent",
+                        retry="safe",
+                    ),
+                    is_error=True,
+                )
+            obs_ms = round((time.perf_counter() - obs_started) * 1000, 2)
 
         if expected_snap is not None and pre_obs["snapshot_id"] != expected_snap:
             return _format_tool_result(
@@ -9938,72 +10816,234 @@ class JevMcpServer:
             )
 
         self._check_cancelled()
+        raw_auto_recover = args.get("auto_recover_stale")
+        auto_recover_enabled = bool(
+            not self.v1_compat
+            and expected_snap is None
+            and raw_auto_recover is not False
+        )
+        raw_max_stale = args.get("max_stale_retries")
+        max_stale_retries = (
+            max(0, min(2, int(raw_max_stale)))
+            if isinstance(raw_max_stale, int) and not isinstance(raw_max_stale, bool)
+            else (1 if auto_recover_enabled else 0)
+        )
+        stale_recovered = False
+        stale_recovery_attempts = 0
+        stale_recovery_strategy: str | None = None
+
         dispatch_driver_args = {
             k: v for k, v in authorized["arguments"].items() if k != "snapshot_id"
         }
-        dispatch_started = time.perf_counter()
-        try:
-            dispatch_res = driver.call_tool(authorized["tool"], dispatch_driver_args)
-            dispatch_text = "".join(
-                c.get("text", "") for c in (dispatch_res.get("content") or []) if isinstance(c, Mapping)
-            ).strip()
-            if dispatch_res.get("isError"):
-                before_send, refusal_code = _classify_driver_dispatch_refusal(dispatch_res)
-                if before_send:
-                    return _format_tool_result(
-                        _with_delivery(
-                            {
-                                "schema": "agy_cua.jev_browser_step_v1",
-                                "status": "dispatch_refused",
-                                "verification_outcome": "not_executed",
-                                "reason": dispatch_text or f"browser tool refused pre-delivery ({refusal_code or 'refused'})",
-                                "refusal_code": refusal_code,
-                                "target_id": target_id,
-                                "tab_id": tab_id,
-                                "pre_snapshot_id": pre_obs["snapshot_id"],
-                                "reranked": reranked,
-                                "verified": False,
-                                "action_dispatched": False,
-                                "uncertain_side_effect": False,
-                                "accounting": self.accounting.to_dict(),
-                            },
-                            delivery="not_sent",
-                            retry="safe",
-                        ),
-                        is_error=True,
-                    )
-                raise RuntimeError(dispatch_text or "browser tool returned isError=true")
-        except _RequestCancelledError:
-            self.accounting.uncertain_side_effects += 1
-            self.accounting.halted = True
-            self.accounting.halt_reason = "cancelled_during_browser_dispatch"
-            raise
-        except Exception as exc:
-            self.accounting.uncertain_side_effects += 1
-            self.accounting.halted = True
-            self.accounting.halt_reason = "uncertain_browser_dispatch_side_effect"
-            return _format_tool_result(
-                _with_delivery(
-                    {
-                        "schema": "agy_cua.jev_browser_step_v1",
-                        "status": "dispatch_failed",
-                        "verification_outcome": "outcome_unknown",
-                        "reason": str(exc),
-                        "target_id": target_id,
-                        "tab_id": tab_id,
-                        "pre_snapshot_id": pre_obs["snapshot_id"],
-                        "reranked": reranked,
-                        "verified": False,
-                        "action_dispatched": True,
-                        "uncertain_side_effect": True,
-                        "accounting": self.accounting.to_dict(),
-                    },
-                    delivery="uncertain",
-                    retry="unsafe",
-                ),
-                is_error=True,
-            )
-        dispatch_ms = round((time.perf_counter() - dispatch_started) * 1000, 2)
+        dispatch_ms = 0.0
+        while True:
+            dispatch_started = time.perf_counter()
+            try:
+                dispatch_res = driver.call_tool(
+                    authorized["tool"],
+                    dispatch_driver_args,
+                    deadline_monotonic=_deadline_monotonic,
+                )
+                dispatch_text = "".join(
+                    c.get("text", "") for c in (dispatch_res.get("content") or []) if isinstance(c, Mapping)
+                ).strip()
+                if dispatch_res.get("isError"):
+                    before_send, refusal_code = _classify_driver_dispatch_refusal(dispatch_res)
+                    if before_send:
+                        dispatch_ms = round(dispatch_ms + (time.perf_counter() - dispatch_started) * 1000, 2)
+                        can_recover_stale = (
+                            auto_recover_enabled
+                            and refusal_code in STALE_REFUSAL_CODES
+                            and stale_recovery_attempts < max_stale_retries
+                        )
+                        if can_recover_stale:
+                            stale_recovery_attempts += 1
+                            reobs_started = time.perf_counter()
+                            try:
+                                raw_reobs = driver.call_tool(
+                                    "get_browser_state",
+                                    {
+                                        "target_id": target_id,
+                                        "tab_id": tab_id,
+                                        "include_screenshot": False,
+                                        "snapshot_format": "semantic_v2",
+                                    },
+                                    deadline_monotonic=_deadline_monotonic,
+                                )
+                                if raw_reobs.get("isError"):
+                                    raise RuntimeError("stale recovery get_browser_state returned isError=true")
+                                fresh_obs = extract_browser_observation(
+                                    raw_reobs,
+                                    expected_target_id=target_id,
+                                    expected_tab_id=tab_id,
+                                    max_elements_cap=self.max_elements_cap,
+                                    max_auto_candidates=self.max_auto_candidates,
+                                )
+                                obs_ms = round(obs_ms + (time.perf_counter() - reobs_started) * 1000, 2)
+                            except _RequestCancelledError:
+                                raise
+                            except Exception:
+                                obs_ms = round(obs_ms + (time.perf_counter() - reobs_started) * 1000, 2)
+                                fresh_obs = None
+
+                            recovered_this_attempt = False
+                            if fresh_obs is not None:
+                                old_ref = authorized["arguments"].get("ref")
+                                rebound = (
+                                    _rebind_browser_element(pre_obs, fresh_obs, str(old_ref), authorized["tool"])
+                                    if isinstance(old_ref, str) and old_ref
+                                    else None
+                                )
+                                if rebound is not None:
+                                    new_ref, new_el = rebound
+                                    new_args = dict(authorized["arguments"])
+                                    new_args["ref"] = new_ref
+                                    new_args["snapshot_id"] = fresh_obs["snapshot_id"]
+                                    gate_err = _check_commit_safety_gate(
+                                        fresh_obs, str(new_el.get("label") or ""), authorized["tool"], new_args
+                                    )
+                                    if gate_err is None:
+                                        pre_obs = fresh_obs
+                                        authorized = {**authorized, "arguments": new_args}
+                                        dispatch_driver_args = {
+                                            k: v for k, v in new_args.items() if k != "snapshot_id"
+                                        }
+                                        stale_recovered = True
+                                        stale_recovery_strategy = "deterministic_rebind"
+                                        recovered_this_attempt = True
+                                elif (
+                                    mode == "jev"
+                                    and args.get("candidates") is None
+                                    and self.accounting.calls_used < self.accounting.max_calls
+                                ):
+                                    try:
+                                        fresh_cands = build_bound_browser_candidates(
+                                            None,
+                                            fresh_obs,
+                                            action_value=action_value,
+                                            max_auto_candidates=self.max_auto_candidates,
+                                        )
+                                        fresh_synth_snap = (
+                                            fresh_obs["snapshot_id"]
+                                            if SNAPSHOT_ID_RE.match(fresh_obs["snapshot_id"])
+                                            else f"s{abs(hash(fresh_obs['snapshot_id'])) & 0xFFFFFFFF:08x}"
+                                        )
+                                        fresh_sel_els = [
+                                            {
+                                                "element_index": e["element_index"],
+                                                "role": e["role"],
+                                                "label": f"[{e['ref']}] {e['label']}",
+                                                "state": e["state"],
+                                                "supported_actions": list(e.get("supported_actions") or []),
+                                            }
+                                            for e in fresh_obs["elements"]
+                                        ]
+                                        fresh_req = validate_select_request(
+                                            _fit_select_request_to_byte_budget(
+                                                {
+                                                    "goal": goal,
+                                                    "pid": 1,
+                                                    "window_id": 1,
+                                                    "snapshot_id": fresh_synth_snap,
+                                                    "elements": fresh_sel_els[: self.max_elements_cap],
+                                                    "candidates": [{"id": c["id"], "description": c["description"]} for c in fresh_cands],
+                                                },
+                                                max_json_bytes=self.max_json_bytes,
+                                            ),
+                                            max_elements=self.max_elements_cap,
+                                            max_candidates=self.max_candidates,
+                                            max_json_bytes=self.max_json_bytes,
+                                        )
+                                        route_r = resolve_route(self.env, self.keychain_reader)
+                                        dec_r = evaluate_jev_choice(
+                                            {**fresh_req, "surface": "browser_dom"},
+                                            route_r,
+                                            self.accounting,
+                                            self.http_post,
+                                        )
+                                        provider_ms = round(float(provider_ms) + float(dec_r.get("provider_ms", 0.0)), 2)
+                                        if dec_r.get("kind") == "selected":
+                                            auth_r = authorize_browser_candidate_dispatch(
+                                                dec_r,
+                                                fresh_cands,
+                                                expected_target_id=target_id,
+                                                expected_tab_id=tab_id,
+                                                current_snapshot_id=fresh_obs["snapshot_id"],
+                                                valid_refs=fresh_obs["valid_refs"],
+                                            )
+                                            pre_obs = fresh_obs
+                                            bound_cands = fresh_cands
+                                            decision = dec_r
+                                            authorized = auth_r
+                                            dispatch_driver_args = {
+                                                k: v for k, v in authorized["arguments"].items() if k != "snapshot_id"
+                                            }
+                                            stale_recovered = True
+                                            stale_recovery_strategy = "reselect"
+                                            recovered_this_attempt = True
+                                    except Exception:
+                                        recovered_this_attempt = False
+                            if recovered_this_attempt:
+                                continue
+
+                        return _format_tool_result(
+                            _with_delivery(
+                                {
+                                    "schema": "agy_cua.jev_browser_step_v1",
+                                    "status": "dispatch_refused",
+                                    "verification_outcome": "not_executed",
+                                    "reason": dispatch_text or f"browser tool refused pre-delivery ({refusal_code or 'refused'})",
+                                    "refusal_code": refusal_code,
+                                    "stale_recovered": False,
+                                    "stale_recovery_attempts": stale_recovery_attempts,
+                                    "target_id": target_id,
+                                    "tab_id": tab_id,
+                                    "pre_snapshot_id": pre_obs["snapshot_id"],
+                                    "reranked": reranked,
+                                    "verified": False,
+                                    "action_dispatched": False,
+                                    "uncertain_side_effect": False,
+                                    "accounting": self.accounting.to_dict(),
+                                },
+                                delivery="not_sent",
+                                retry="safe",
+                            ),
+                            is_error=True,
+                        )
+                    raise RuntimeError(dispatch_text or "browser tool returned isError=true")
+                dispatch_ms = round(dispatch_ms + (time.perf_counter() - dispatch_started) * 1000, 2)
+                break
+            except _RequestCancelledError:
+                self.accounting.uncertain_side_effects += 1
+                self.accounting.halted = True
+                self.accounting.halt_reason = "cancelled_during_browser_dispatch"
+                raise
+            except Exception as exc:
+                self.accounting.uncertain_side_effects += 1
+                self.accounting.halted = True
+                self.accounting.halt_reason = "uncertain_browser_dispatch_side_effect"
+                return _format_tool_result(
+                    _with_delivery(
+                        {
+                            "schema": "agy_cua.jev_browser_step_v1",
+                            "status": "dispatch_failed",
+                            "verification_outcome": "outcome_unknown",
+                            "error_category": _classify_driver_error_category(exc),
+                            "reason": str(exc),
+                            "target_id": target_id,
+                            "tab_id": tab_id,
+                            "pre_snapshot_id": pre_obs["snapshot_id"],
+                            "reranked": reranked,
+                            "verified": False,
+                            "action_dispatched": True,
+                            "uncertain_side_effect": True,
+                            "accounting": self.accounting.to_dict(),
+                        },
+                        delivery="uncertain",
+                        retry="unsafe",
+                    ),
+                    is_error=True,
+                )
 
         expected_post = args.get("expected_postcondition")
         eff_wait_ms = (
@@ -10060,11 +11100,13 @@ class JevMcpServer:
             if eff_wait_ms > 0 and not post_ok and _is_retryable_postcondition_reason(verify_reason):
                 settle_deadline = verify_started_mono + (eff_wait_ms / 1000.0)
                 min_browser_read_s = 0.05
+                _browser_settle_backoff_s = (0.025, 0.045, 0.075, 0.10)
                 while not post_ok and _is_retryable_postcondition_reason(verify_reason):
                     rem_settle = settle_deadline - time.monotonic()
                     if rem_settle <= min_browser_read_s + 0.01:
                         break
-                    self._sleep_or_cancel(min(0.10, max(0.01, rem_settle - min_browser_read_s)))
+                    step_delay_s = _browser_settle_backoff_s[min(verify_polls - 1, len(_browser_settle_backoff_s) - 1)]
+                    self._sleep_or_cancel(min(step_delay_s, max(0.01, rem_settle - min_browser_read_s)))
                     if settle_deadline - time.monotonic() < min_browser_read_s:
                         break
                     try:
@@ -10093,6 +11135,7 @@ class JevMcpServer:
                         "schema": "agy_cua.jev_browser_step_v1",
                         "status": "verification_failed",
                         "verification_outcome": "outcome_unknown",
+                        "error_category": _classify_driver_error_category(exc),
                         "reason": str(exc),
                         "target_id": target_id,
                         "tab_id": tab_id,
@@ -10109,6 +11152,8 @@ class JevMcpServer:
                 is_error=True,
             )
         verify_ms = round((time.perf_counter() - verify_started) * 1000, 2)
+        if _out_post_obs is not None:
+            _out_post_obs.append(post_obs)
 
         if args.get("expected_postcondition") is None:
             verification_outcome = "state_changed" if state_changed else "dispatched"
@@ -10127,6 +11172,7 @@ class JevMcpServer:
             k: ("<redacted>" if k in {"text", "value"} else v)
             for k, v in authorized["arguments"].items()
         }
+        browser_state_diff = _compute_state_diff(pre_obs, post_obs, is_browser=True)
         payload = _with_delivery(
             {
                 "schema": "agy_cua.jev_browser_step_v1",
@@ -10138,7 +11184,11 @@ class JevMcpServer:
                 "verification_reason": verify_reason,
                 "verify_polls": verify_polls,
                 "reranked": reranked,
+                "stale_recovered": stale_recovered,
+                "stale_recovery_attempts": stale_recovery_attempts,
+                **({"stale_recovery_strategy": stale_recovery_strategy} if stale_recovery_strategy else {}),
                 "state_changed": state_changed,
+                "state_diff": browser_state_diff,
                 "target_id": target_id,
                 "tab_id": tab_id,
                 "session_id": self.session_id,
@@ -10171,6 +11221,252 @@ class JevMcpServer:
         )
         self._record_trace(payload)
         return _format_tool_result(payload, is_error=is_err)
+
+    def handle_browser_batch(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        batch_started = time.perf_counter()
+        self._check_cancelled()
+
+        def _bb_refuse(fields: Mapping[str, Any]) -> dict[str, Any]:
+            payload = _with_delivery(
+                {
+                    "schema": "agy_cua.jev_browser_batch_v1",
+                    "verification_outcome": "not_executed",
+                    "verified": False,
+                    "uncertain_side_effect": False,
+                    "session_id": self.session_id,
+                    **fields,
+                },
+                delivery="not_sent",
+                retry="safe",
+            )
+            return _format_tool_result(payload, is_error=True)
+
+        if not isinstance(args, Mapping):
+            return _bb_refuse({"status": "refused", "reason": "invalid_arguments"})
+
+        raw_steps = args.get("steps")
+        steps_list = raw_steps if isinstance(raw_steps, list) else []
+
+        def format_remaining(start_idx: int) -> list[dict[str, Any]]:
+            rem: list[dict[str, Any]] = []
+            for idx in range(start_idx, len(steps_list)):
+                item = steps_list[idx]
+                if isinstance(item, Mapping):
+                    rem.append({
+                        "step_index": idx,
+                        "goal": item.get("goal"),
+                        "mode": item.get("mode", "jev"),
+                        "expected_postcondition": item.get("expected_postcondition"),
+                    })
+                else:
+                    rem.append({"step_index": idx})
+            return rem
+
+        if self.accounting.halted:
+            return _bb_refuse({
+                "status": "halted",
+                "reason": self.accounting.halt_reason or "session_halted",
+                "total_steps": len(steps_list),
+                "completed_count": 0,
+                "completed_steps": [],
+                "failed_step": None,
+                "remaining_steps": format_remaining(0),
+                "accounting": self.accounting.to_dict(),
+            })
+
+        target_id = str(args.get("target_id") or "isolated").strip()
+        tab_id = str(args.get("tab_id") or "tab-1").strip()
+        if not isinstance(raw_steps, list) or len(raw_steps) < 1 or len(raw_steps) > MAX_BATCH_STEPS:
+            return _bb_refuse({
+                "status": "refused",
+                "reason": f"steps must be a non-empty list of at most {MAX_BATCH_STEPS} steps",
+                "target_id": target_id,
+                "tab_id": tab_id,
+            })
+
+        for idx, step_spec in enumerate(raw_steps):
+            if not isinstance(step_spec, Mapping):
+                return _bb_refuse({"status": "refused", "reason": f"step[{idx}] must be an object", "target_id": target_id, "tab_id": tab_id})
+            s_goal = step_spec.get("goal")
+            if not isinstance(s_goal, str) or not s_goal.strip() or len(s_goal) > MAX_GOAL_CHARS:
+                return _bb_refuse({"status": "refused", "reason": f"step[{idx}] missing valid goal", "target_id": target_id, "tab_id": tab_id})
+            s_post = step_spec.get("expected_postcondition")
+            if not isinstance(s_post, Mapping) or not s_post:
+                return _bb_refuse({"status": "refused", "reason": f"step[{idx}] missing expected_postcondition", "target_id": target_id, "tab_id": tab_id})
+            s_mode = str(step_spec.get("mode") or ("deterministic" if step_spec.get("deterministic") is True else "jev")).strip()
+            if s_mode not in {"jev", "deterministic"}:
+                return _bb_refuse({"status": "refused", "reason": f"step[{idx}] invalid mode={s_mode!r}", "target_id": target_id, "tab_id": tab_id})
+
+        raw_timeout = (
+            args["timeout_ms"]
+            if "timeout_ms" in args and args["timeout_ms"] is not None
+            else self.env.get("AGY_CUA_BATCH_TIMEOUT_MS")
+        )
+        batch_timeout_ms = clamp_batch_timeout_ms(raw_timeout)
+        batch_deadline = time.monotonic() + (batch_timeout_ms / 1000.0)
+        allow_drift = bool(args.get("allow_interstep_drift", False))
+        chain_obs = bool(args.get("chain_observations", False))
+        chain_effective = chain_obs and allow_drift
+        initial_expected_snap = args.get("expected_snapshot_id")
+
+        completed_steps: list[dict[str, Any]] = []
+        failed_step: dict[str, Any] | None = None
+        remaining_steps: list[dict[str, Any]] = []
+        prev_post_obs: dict[str, Any] | None = None
+
+        agg_observe_ms = 0.0
+        agg_provider_ms = 0.0
+        agg_dispatch_ms = 0.0
+        agg_verify_ms = 0.0
+
+        for idx, step_spec in enumerate(raw_steps):
+            self._check_cancelled()
+            if time.monotonic() >= batch_deadline:
+                failed_step = _with_delivery(
+                    {
+                        "step_index": idx,
+                        "goal": step_spec.get("goal"),
+                        "mode": step_spec.get("mode", "jev"),
+                        "status": "batch_timeout",
+                        "verification_outcome": "not_executed",
+                        "verified": False,
+                        "action_dispatched": False,
+                        "uncertain_side_effect": False,
+                        "reason": f"batch_timeout_exceeded ({batch_timeout_ms} ms)",
+                    },
+                    delivery="not_sent",
+                    retry="safe",
+                )
+                remaining_steps = format_remaining(idx + 1)
+                break
+
+            step_args: dict[str, Any] = {
+                "goal": step_spec["goal"],
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "expected_postcondition": step_spec["expected_postcondition"],
+            }
+            for opt_k in ("value", "mode", "deterministic", "wait_timeout_ms", "candidates", "auto_recover_stale", "max_stale_retries"):
+                if opt_k in step_spec and step_spec[opt_k] is not None:
+                    step_args[opt_k] = step_spec[opt_k]
+            if "expected_snapshot_id" in step_spec:
+                step_args["expected_snapshot_id"] = step_spec["expected_snapshot_id"]
+            elif idx == 0 and initial_expected_snap is not None:
+                step_args["expected_snapshot_id"] = initial_expected_snap
+
+            out_obs: list[dict[str, Any]] = []
+            use_chained = prev_post_obs if (chain_effective and prev_post_obs is not None) else None
+            step_res = self.handle_browser_step(
+                step_args,
+                _deadline_monotonic=batch_deadline,
+                _chained_obs=use_chained,
+                _out_post_obs=out_obs,
+            )
+            step_sc = step_res.get("structuredContent") or {}
+            t_ms = step_sc.get("timings_ms") or {}
+            agg_observe_ms = round(agg_observe_ms + float(t_ms.get("observe_ms", 0.0)), 2)
+            agg_provider_ms = round(agg_provider_ms + float(t_ms.get("provider_ms", 0.0)), 2)
+            agg_dispatch_ms = round(agg_dispatch_ms + float(t_ms.get("dispatch_ms", 0.0)), 2)
+            agg_verify_ms = round(agg_verify_ms + float(t_ms.get("verify_ms", 0.0)), 2)
+
+            summary_item = {
+                "step_index": idx,
+                "goal": step_spec["goal"],
+                "mode": step_sc.get("mode", step_spec.get("mode", "jev")),
+                "status": step_sc.get("status"),
+                "verification_outcome": step_sc.get("verification_outcome"),
+                "delivery": step_sc.get("delivery"),
+                "retry": step_sc.get("retry"),
+                "verified": bool(step_sc.get("verified")),
+                "action_dispatched": bool(step_sc.get("action_dispatched", False)),
+                "stale_recovered": bool(step_sc.get("stale_recovered", False)),
+                "uncertain_side_effect": bool(step_sc.get("uncertain_side_effect")),
+                "reason": step_sc.get("verification_reason") or step_sc.get("reason"),
+                "pre_snapshot_id": step_sc.get("pre_snapshot_id"),
+                "post_snapshot_id": step_sc.get("post_snapshot_id"),
+                "post_url": step_sc.get("post_url"),
+                "post_static_texts": step_sc.get("post_static_texts"),
+                "state_diff": step_sc.get("state_diff"),
+                "selected_id": step_sc.get("selected_id"),
+                "dispatched_tool": step_sc.get("dispatched_tool"),
+                "dispatched_arguments": step_sc.get("dispatched_arguments"),
+                "returned_model": step_sc.get("returned_model"),
+                "confidence": step_sc.get("confidence"),
+                "verify_polls": step_sc.get("verify_polls", 1),
+                "observation_chained": use_chained is not None,
+                "timings_ms": t_ms,
+            }
+
+            if step_sc.get("status") == "verified" and step_sc.get("verification_outcome") == "goal_verified":
+                completed_steps.append(summary_item)
+                prev_post_obs = out_obs[0] if out_obs else None
+            else:
+                failed_step = summary_item
+                remaining_steps = format_remaining(idx + 1)
+                break
+
+        all_verified = failed_step is None and len(completed_steps) == len(raw_steps)
+        uncertain = bool(failed_step and failed_step.get("uncertain_side_effect"))
+        batch_status = "verified" if all_verified else str((failed_step or {}).get("status") or "batch_failed")
+        batch_outcome = (
+            "goal_verified"
+            if all_verified
+            else str((failed_step or {}).get("verification_outcome") or "not_executed")
+        )
+        if all_verified:
+            batch_delivery = "sent"
+            batch_retry = "not_needed"
+        elif not completed_steps and (failed_step or {}).get("delivery") == "not_sent" and (failed_step or {}).get("retry") == "safe":
+            batch_delivery = "not_sent"
+            batch_retry = "safe"
+        elif uncertain:
+            batch_delivery = "uncertain"
+            batch_retry = "unsafe"
+        elif completed_steps:
+            batch_delivery = "partial"
+            batch_retry = "unsafe"
+        else:
+            batch_delivery = str((failed_step or {}).get("delivery") or "sent")
+            batch_retry = "unsafe"
+
+        batch_payload = _with_delivery(
+            {
+                "schema": "agy_cua.jev_browser_batch_v1",
+                "status": batch_status,
+                "verification_outcome": batch_outcome,
+                "verified": all_verified,
+                "all_verified": all_verified,
+                "goal_verified": all_verified,
+                "chain_observations_effective": chain_effective,
+                "uncertain_side_effect": uncertain,
+                "target_id": target_id,
+                "tab_id": tab_id,
+                "session_id": self.session_id,
+                "pre_snapshot_id": completed_steps[0].get("pre_snapshot_id") if completed_steps else (failed_step or {}).get("pre_snapshot_id"),
+                "post_snapshot_id": completed_steps[-1].get("post_snapshot_id") if all_verified and completed_steps else (failed_step or {}).get("post_snapshot_id"),
+                "post_url": completed_steps[-1].get("post_url") if all_verified and completed_steps else (failed_step or {}).get("post_url"),
+                "post_static_texts": list((completed_steps[-1].get("post_static_texts") if all_verified and completed_steps else []) or []),
+                "selected_ids": [s["selected_id"] for s in completed_steps if isinstance(s.get("selected_id"), str)],
+                "total_steps": len(raw_steps),
+                "completed_count": len(completed_steps),
+                "completed_steps": completed_steps,
+                "failed_step": failed_step,
+                "remaining_steps": remaining_steps,
+                "halted_at_step_index": None if all_verified else (failed_step or {}).get("step_index"),
+                "timings_ms": {
+                    "observe_ms": agg_observe_ms,
+                    "provider_ms": agg_provider_ms,
+                    "dispatch_ms": agg_dispatch_ms,
+                    "verify_ms": agg_verify_ms,
+                    "total_ms": round((time.perf_counter() - batch_started) * 1000, 2),
+                },
+                "accounting": self.accounting.to_dict(),
+            },
+            delivery=batch_delivery,
+            retry=batch_retry,
+        )
+        self._record_trace(batch_payload)
+        return _format_tool_result(batch_payload, is_error=(not all_verified))
 
     def handle_batch(self, args: Mapping[str, Any]) -> dict[str, Any]:
         batch_started = time.perf_counter()
@@ -10764,6 +12060,8 @@ class JevMcpServer:
                     res = self.handle_browser_prepare(arguments)
                 elif name == "jev_browser_step":
                     res = self.handle_browser_step(arguments)
+                elif name == "jev_browser_batch":
+                    res = self.handle_browser_batch(arguments)
                 elif name in {"jev_batch", "jev_run_steps"}:
                     res = self.handle_batch(arguments)
                 elif name == "jev_sequence":
