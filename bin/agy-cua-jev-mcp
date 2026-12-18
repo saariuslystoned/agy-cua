@@ -115,6 +115,26 @@ UI_TREE_REVISION_TOOLS = frozenset({
 })
 
 _UI_TREE_REVISION_RE = re.compile(r"\bui_tree_revision=(\d+)\b")
+_DISPLAY_GENERATION_RE = re.compile(r"\bdisplay_generation=(\d+)\b")
+_CAPTURED_MONOTONIC_NS_RE = re.compile(r"\bcaptured_monotonic_ns=(\d+)\b")
+_INTERRUPTION_REVISION_RE = re.compile(r"\binterruption_revision=(\d+)\b")
+
+DISPLAY_GENERATION_TOOLS = UI_TREE_REVISION_TOOLS
+DISPLAY_GENERATION_PROBE_TOOLS = DISPLAY_GENERATION_TOOLS | frozenset({"get_window_state", "get_desktop_state"})
+SYNTHETIC_KEYSTROKE_TOOLS = frozenset({"type_text", "press_key", "hotkey"})
+MUTATING_DRIVER_TOOLS = UI_TREE_REVISION_TOOLS | frozenset({"invoke_menu", "set_window_frame"})
+PREEMPTION_REFUSAL_CODES = frozenset({
+    "human_preempted",
+    "reobserve_required_after_interruption",
+    "double_escape_abort",
+})
+PRE_DELIVERY_REFUSAL_CODES = frozenset({
+    "stale_revision",
+    "stale_display_frame",
+    "secure_event_input_active",
+    "input_monitoring_missing",
+}) | PREEMPTION_REFUSAL_CODES
+VALID_CURSOR_MODES = frozenset({"off", "parked", "hardware"})
 
 SNAPSHOT_ID_RE = re.compile(r"^s[0-9a-f]{8,}$")
 BROWSER_SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
@@ -256,19 +276,250 @@ def _with_delivery(payload: dict[str, Any], *, delivery: str, retry: str) -> dic
     return out
 
 
+def _parse_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return None
+
+
+def _parse_positive_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return None
+
+
+def _parse_optional_bool(val: Any) -> bool | None:
+    return val if isinstance(val, bool) else None
+
+
+def resolve_cursor_mode(env: Mapping[str, str] = os.environ) -> str:
+    """Resolve effective agent cursor mode: 'off' (default), 'parked', or 'hardware'."""
+    raw = str(env.get("AGY_CUA_JEV_CURSOR_MODE") or "").strip().lower()
+    if raw in VALID_CURSOR_MODES:
+        return raw
+    if env.get("AGY_CUA_JEV_LEGACY_CURSOR") == "1":
+        return "hardware"
+    return "off"
+
+
+def _extract_macos_observation_metadata(sc: Mapping[str, Any], text_header: str = "") -> dict[str, Any]:
+    """Extract clean-room macOS capture, security, and preemption metadata from observation payloads."""
+    first_line = text_header.splitlines()[0] if text_header else ""
+    nested_capture = [
+        sc.get(k) for k in ("capture", "frame", "display") if isinstance(sc.get(k), Mapping)
+    ]
+    nested_security = [
+        sc.get(k) for k in ("security", "permissions", "input_state") if isinstance(sc.get(k), Mapping)
+    ]
+    nested_preemption = [
+        sc.get(k) for k in ("preemption", "interruption") if isinstance(sc.get(k), Mapping)
+    ]
+
+    display_generation = _parse_nonneg_int(sc.get("display_generation"))
+    if display_generation is None:
+        for sub in nested_capture:
+            display_generation = _parse_nonneg_int(sub.get("display_generation"))
+            if display_generation is not None:
+                break
+    if display_generation is None and first_line:
+        m = _DISPLAY_GENERATION_RE.search(first_line)
+        if m:
+            display_generation = int(m.group(1))
+
+    captured_monotonic_ns = _parse_nonneg_int(sc.get("captured_monotonic_ns"))
+    if captured_monotonic_ns is None:
+        for sub in nested_capture:
+            captured_monotonic_ns = _parse_nonneg_int(sub.get("captured_monotonic_ns"))
+            if captured_monotonic_ns is not None:
+                break
+    if captured_monotonic_ns is None and first_line:
+        m = _CAPTURED_MONOTONIC_NS_RE.search(first_line)
+        if m:
+            captured_monotonic_ns = int(m.group(1))
+
+    secure_event_input_enabled = _parse_optional_bool(sc.get("secure_event_input_enabled"))
+    if secure_event_input_enabled is None:
+        for sub in nested_security:
+            secure_event_input_enabled = _parse_optional_bool(sub.get("secure_event_input_enabled"))
+            if secure_event_input_enabled is not None:
+                break
+
+    secure_event_input_pid = _parse_positive_int(sc.get("secure_event_input_pid"))
+    if secure_event_input_pid is None:
+        for sub in nested_security:
+            secure_event_input_pid = _parse_positive_int(sub.get("secure_event_input_pid"))
+            if secure_event_input_pid is not None:
+                break
+
+    input_monitoring = _parse_optional_bool(sc.get("input_monitoring"))
+    if input_monitoring is None:
+        for sub in nested_security:
+            input_monitoring = _parse_optional_bool(sub.get("input_monitoring"))
+            if input_monitoring is not None:
+                break
+
+    interruption_revision = _parse_nonneg_int(sc.get("interruption_revision"))
+    if interruption_revision is None:
+        for sub in nested_preemption:
+            interruption_revision = _parse_nonneg_int(sub.get("interruption_revision"))
+            if interruption_revision is not None:
+                break
+    if interruption_revision is None and first_line:
+        m = _INTERRUPTION_REVISION_RE.search(first_line)
+        if m:
+            interruption_revision = int(m.group(1))
+
+    return {
+        "display_generation": display_generation,
+        "captured_monotonic_ns": captured_monotonic_ns,
+        "secure_event_input_enabled": secure_event_input_enabled,
+        "secure_event_input_pid": secure_event_input_pid,
+        "input_monitoring": input_monitoring,
+        "interruption_revision": interruption_revision,
+    }
+
+
+def extract_desktop_observation_metadata(driver_result: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract Slice 1-3 macOS metadata from a get_desktop_state observation result."""
+    sc = driver_result.get("structuredContent")
+    sc_map = sc if isinstance(sc, Mapping) else {}
+    text_hdr = "".join(
+        c.get("text", "")
+        for c in (driver_result.get("content") or [])
+        if isinstance(c, Mapping) and c.get("type") == "text"
+    )
+    return _extract_macos_observation_metadata(sc_map, text_hdr)
+
+
+def _extract_preemption_details(res: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract structured preemption fields from a driver refusal response."""
+    sc = res.get("structuredContent")
+    if not isinstance(sc, Mapping):
+        return {
+            "interruption_revision": None,
+            "interruption_kind": None,
+            "cooldown_remaining_ms": None,
+        }
+    containers: list[Mapping[str, Any]] = [sc]
+    for key in ("refusal", "preemption", "interruption"):
+        sub = sc.get(key)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+
+    int_rev: int | None = None
+    for c in containers:
+        for rk in ("interruption_revision", "current_interruption_revision", "current"):
+            int_rev = _parse_nonneg_int(c.get(rk))
+            if int_rev is not None:
+                break
+        if int_rev is not None:
+            break
+
+    int_kind: str | None = None
+    for c in containers:
+        for kk in ("interruption_kind", "kind"):
+            raw_k = c.get(kk)
+            if isinstance(raw_k, str) and raw_k.strip():
+                int_kind = raw_k.strip()
+                break
+        if int_kind is not None:
+            break
+
+    cooldown_ms: int | float | None = None
+    for c in containers:
+        for ck in ("cooldown_remaining_ms", "remaining_cooldown_ms"):
+            raw_cd = c.get(ck)
+            if isinstance(raw_cd, (int, float)) and not isinstance(raw_cd, bool) and raw_cd >= 0:
+                cooldown_ms = raw_cd
+                break
+        if cooldown_ms is not None:
+            break
+
+    return {
+        "interruption_revision": int_rev,
+        "interruption_kind": int_kind,
+        "cooldown_remaining_ms": cooldown_ms,
+    }
+
+
+def _extract_security_refusal_details(res: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract secure input / Input Monitoring fields from a driver refusal response."""
+    sc = res.get("structuredContent")
+    if not isinstance(sc, Mapping):
+        return {
+            "secure_event_input_enabled": None,
+            "secure_event_input_pid": None,
+            "input_monitoring": None,
+        }
+    containers: list[Mapping[str, Any]] = [sc]
+    for key in ("refusal", "security", "permissions", "input_state"):
+        sub = sc.get(key)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+
+    sei_enabled: bool | None = None
+    sei_pid: int | None = None
+    im_state: bool | None = None
+    for c in containers:
+        if sei_enabled is None:
+            sei_enabled = _parse_optional_bool(c.get("secure_event_input_enabled"))
+        if sei_pid is None:
+            sei_pid = _parse_positive_int(c.get("secure_event_input_pid"))
+        if im_state is None:
+            im_state = _parse_optional_bool(c.get("input_monitoring"))
+    return {
+        "secure_event_input_enabled": sei_enabled,
+        "secure_event_input_pid": sei_pid,
+        "input_monitoring": im_state,
+    }
+
+
+def _candidates_use_coordinates(raw_cands: Any) -> bool:
+    if not isinstance(raw_cands, list):
+        return False
+    for item in raw_cands:
+        if isinstance(item, Mapping):
+            sub = item.get("arguments") if isinstance(item.get("arguments"), Mapping) else item
+            if any(k in sub for k in ("x", "y", "from_x", "from_y", "to_x", "to_y")):
+                return True
+    return False
+
+
+def _is_driver_error_or_refusal(res: Mapping[str, Any]) -> bool:
+    if res.get("isError"):
+        return True
+    sc = res.get("structuredContent")
+    if not isinstance(sc, Mapping):
+        return False
+    if sc.get("status") == "refused" or isinstance(sc.get("refusal"), Mapping):
+        return True
+    if str(sc.get("effect") or "").strip().lower() == "refused":
+        return True
+    sc_code = str(sc.get("code") or sc.get("error_code") or "").strip()
+    return sc_code in PRE_DELIVERY_REFUSAL_CODES
+
+
 def _classify_driver_dispatch_refusal(res: Mapping[str, Any]) -> tuple[bool, str | None]:
     """Return (guaranteed_not_sent, refusal_code) when cua-driver refused pre-delivery."""
     sc = res.get("structuredContent")
     if not isinstance(sc, Mapping):
         return False, None
     refusal = sc.get("refusal") if isinstance(sc.get("refusal"), Mapping) else None
-    refusal_code = str(refusal.get("code") or "").strip() if refusal is not None else ""
-    sc_code = str(sc.get("code") or "").strip()
+    refusal_code = (
+        str(refusal.get("code") or refusal.get("error_code") or "").strip()
+        if refusal is not None
+        else ""
+    )
+    sc_code = str(sc.get("code") or sc.get("error_code") or "").strip()
     code = refusal_code or sc_code or None
     effect = str(sc.get("effect") or "").strip().lower()
     actual_delivery = sc.get("actual_delivery") if isinstance(sc.get("actual_delivery"), Mapping) else None
     delivery_mode = str(actual_delivery.get("mode") or "").strip().lower() if actual_delivery else ""
-    if code == "stale_revision" or effect == "refused" or (delivery_mode == "not_applicable" and effect != "unverifiable"):
+    if (
+        code in PRE_DELIVERY_REFUSAL_CODES
+        or effect == "refused"
+        or (delivery_mode == "not_applicable" and effect != "unverifiable")
+    ):
         return True, code
     return False, None
 
@@ -2420,6 +2671,7 @@ def extract_window_observation(
         rev_match = _UI_TREE_REVISION_RE.search(text_blocks_hdr.splitlines()[0] if text_blocks_hdr else "")
         if rev_match:
             ui_tree_revision = int(rev_match.group(1))
+    macos_meta = _extract_macos_observation_metadata(sc, text_blocks_hdr)
 
     is_diff_payload = (
         sc.get("is_diff") is True
@@ -3700,6 +3952,12 @@ def extract_window_observation(
         "window_id": expected_window_id,
         "snapshot_id": snapshot_id,
         "ui_tree_revision": ui_tree_revision,
+        "display_generation": macos_meta["display_generation"],
+        "captured_monotonic_ns": macos_meta["captured_monotonic_ns"],
+        "secure_event_input_enabled": macos_meta["secure_event_input_enabled"],
+        "secure_event_input_pid": macos_meta["secure_event_input_pid"],
+        "input_monitoring": macos_meta["input_monitoring"],
+        "interruption_revision": macos_meta["interruption_revision"],
         "app_name": obs_context["app_name"],
         "window_title": obs_context["window_title"],
         "window_bounds": window_bounds,
@@ -4657,6 +4915,14 @@ SESSION_SCOPED_DRIVER_TOOLS = frozenset({
     "set_window_frame",
     "start_session",
     "set_agent_cursor_enabled",
+    "set_agent_cursor_mode",
+    "set_overlay_annotation",
+    "remove_overlay_annotation",
+    "clear_overlay_annotations",
+    "list_overlay_annotations",
+    "get_preemption_state",
+    "configure_preemption",
+    "run_steps",
     "end_session",
     "get_browser_state",
     "browser_prepare",
@@ -5405,8 +5671,17 @@ class DriverClient:
         self.supports_root_element_token = False
         self.supports_include_menubar = False
         self.supports_ui_tree_revision: bool | None = None
+        self.supports_display_generation: bool = False
+        self.supports_interruption_revision: bool = False
+        self._display_generation_tools: set[str] | None = None
+        self._interruption_revision_tools: set[str] | None = None
         self.supports_agent_display = False
         self.supports_set_window_frame = False
+        self.supports_agent_cursor_mode = False
+        self.supports_agent_cursor_enabled_mode = False
+        self.supports_overlay_annotations = False
+        self.supports_preemption_state = False
+        self.active_cursor_mode: str = resolve_cursor_mode(env)
         self.driver_version: str | None = None
         self._cancel_event_provider: Callable[[], threading.Event | None] | None = None
         self._lock = threading.Lock()
@@ -5421,8 +5696,17 @@ class DriverClient:
         self.supports_root_element_token = False
         self.supports_include_menubar = False
         self.supports_ui_tree_revision = None
+        self.supports_display_generation = False
+        self.supports_interruption_revision = False
+        self._display_generation_tools = None
+        self._interruption_revision_tools = None
         self.supports_agent_display = False
         self.supports_set_window_frame = False
+        self.supports_agent_cursor_mode = False
+        self.supports_agent_cursor_enabled_mode = False
+        self.supports_overlay_annotations = False
+        self.supports_preemption_state = False
+        self.active_cursor_mode = resolve_cursor_mode(self._env)
         self.driver_version = None
         self._rx_buf.clear()
         if proc is not None:
@@ -5471,6 +5755,136 @@ class DriverClient:
                 self._reset_unlocked()
                 raise RuntimeError(f"cua-driver mcp stdin closed during {method}")
             sent += written
+
+    def _probe_driver_capabilities(self, tools_res: Any) -> None:
+        """Inspect cua-driver tools/list schemas for optional feature flags."""
+        dg_tools: set[str] = set()
+        ir_tools: set[str] = set()
+        for t_def in (tools_res.get("tools") or []) if isinstance(tools_res, Mapping) else []:
+            if not isinstance(t_def, Mapping):
+                continue
+            t_name = t_def.get("name")
+            in_schema = t_def.get("inputSchema")
+            props = in_schema.get("properties") if isinstance(in_schema, Mapping) else None
+            if t_name == "get_window_state" and isinstance(props, Mapping):
+                self.supports_root_element_token = "root_element_token" in props
+                self.supports_include_menubar = "include_menubar" in props
+            elif t_name == "click" and isinstance(props, Mapping):
+                self.supports_ui_tree_revision = "ui_tree_revision" in props
+            elif t_name == "agent_display":
+                self.supports_agent_display = True
+            elif t_name == "set_window_frame":
+                self.supports_set_window_frame = True
+            elif t_name == "set_agent_cursor_mode":
+                self.supports_agent_cursor_mode = True
+            elif t_name == "set_agent_cursor_enabled" and isinstance(props, Mapping):
+                self.supports_agent_cursor_enabled_mode = "mode" in props
+            elif t_name == "set_overlay_annotation":
+                self.supports_overlay_annotations = True
+            elif t_name == "get_preemption_state":
+                self.supports_preemption_state = True
+            if isinstance(t_name, str) and isinstance(props, Mapping):
+                if t_name in DISPLAY_GENERATION_PROBE_TOOLS and "display_generation" in props:
+                    dg_tools.add(t_name)
+                if t_name in MUTATING_DRIVER_TOOLS and "interruption_revision" in props:
+                    ir_tools.add(t_name)
+        self._display_generation_tools = dg_tools
+        self._interruption_revision_tools = ir_tools
+        self.supports_display_generation = bool(dg_tools)
+        self.supports_interruption_revision = bool(ir_tools)
+
+    def _configure_session_cursor_unlocked(self, startup_deadline: float) -> None:
+        """Configure session-scoped agent cursor mode ('off' default, 'parked', or 'hardware')."""
+        cursor_mode = resolve_cursor_mode(self._env)
+        explicit_mode = bool(str(self._env.get("AGY_CUA_JEV_CURSOR_MODE") or "").strip())
+        if cursor_mode == "hardware":
+            self.active_cursor_mode = "hardware"
+            if not explicit_mode or not self.supports_agent_cursor_mode:
+                return
+            target_session = self.session_id or "implicit"
+            try:
+                self._request_unlocked(
+                    "tools/call",
+                    {
+                        "name": "start_session",
+                        "arguments": {"session": target_session},
+                    },
+                    timeout_s=min(1.0, max(0.001, startup_deadline - time.monotonic())),
+                )
+                hw_res = self._request_unlocked(
+                    "tools/call",
+                    {
+                        "name": "set_agent_cursor_mode",
+                        "arguments": {"session": target_session, "mode": "hardware"},
+                    },
+                    timeout_s=min(1.0, max(0.001, startup_deadline - time.monotonic())),
+                )
+                if isinstance(hw_res, Mapping) and _is_driver_error_or_refusal(hw_res):
+                    self.active_cursor_mode = "off"
+                if self.session_id:
+                    self._session_active = True
+            except Exception:
+                self.active_cursor_mode = "off"
+            return
+
+        target_session = self.session_id or "implicit"
+        self.active_cursor_mode = "off"
+        try:
+            self._request_unlocked(
+                "tools/call",
+                {
+                    "name": "start_session",
+                    "arguments": {
+                        "session": target_session,
+                        "cursor_motion": {
+                            "timing": "fixed",
+                            "glide_duration_ms": 1,
+                            "dwell_after_click_ms": 0,
+                        },
+                        "cursor_theme": {"reduced_motion": "on"},
+                    },
+                },
+                timeout_s=min(1.0, max(0.001, startup_deadline - time.monotonic())),
+            )
+            parked_ok = False
+            if cursor_mode == "parked" and self.supports_agent_cursor_mode:
+                mode_res = self._request_unlocked(
+                    "tools/call",
+                    {
+                        "name": "set_agent_cursor_mode",
+                        "arguments": {"session": target_session, "mode": "parked"},
+                    },
+                    timeout_s=min(1.0, max(0.001, startup_deadline - time.monotonic())),
+                )
+                if not (isinstance(mode_res, Mapping) and _is_driver_error_or_refusal(mode_res)):
+                    self.active_cursor_mode = "parked"
+                    parked_ok = True
+            elif cursor_mode == "parked" and self.supports_agent_cursor_enabled_mode:
+                mode_res = self._request_unlocked(
+                    "tools/call",
+                    {
+                        "name": "set_agent_cursor_enabled",
+                        "arguments": {"session": target_session, "enabled": True, "mode": "parked"},
+                    },
+                    timeout_s=min(1.0, max(0.001, startup_deadline - time.monotonic())),
+                )
+                if not (isinstance(mode_res, Mapping) and _is_driver_error_or_refusal(mode_res)):
+                    self.active_cursor_mode = "parked"
+                    parked_ok = True
+            if not parked_ok:
+                self._request_unlocked(
+                    "tools/call",
+                    {
+                        "name": "set_agent_cursor_enabled",
+                        "arguments": {"session": target_session, "enabled": False},
+                    },
+                    timeout_s=min(1.0, max(0.001, startup_deadline - time.monotonic())),
+                )
+                self.active_cursor_mode = "off"
+            if self.session_id:
+                self._session_active = True
+        except Exception:
+            self.active_cursor_mode = "off"
 
     def _ensure_started(self, max_timeout_s: float | None = None) -> subprocess.Popen[bytes]:
         if self._proc is not None and self._proc.poll() is None:
@@ -5531,58 +5945,10 @@ class DriverClient:
                         {},
                         timeout_s=min(1.5, max(0.001, startup_deadline - time.monotonic())),
                     )
-                    for t_def in (tools_res.get("tools") or []) if isinstance(tools_res, Mapping) else []:
-                        if not isinstance(t_def, Mapping):
-                            continue
-                        t_name = t_def.get("name")
-                        in_schema = t_def.get("inputSchema")
-                        props = in_schema.get("properties") if isinstance(in_schema, Mapping) else None
-                        if t_name == "get_window_state" and isinstance(props, Mapping):
-                            self.supports_root_element_token = "root_element_token" in props
-                            self.supports_include_menubar = "include_menubar" in props
-                        elif t_name == "click" and isinstance(props, Mapping):
-                            self.supports_ui_tree_revision = "ui_tree_revision" in props
-                        elif t_name == "agent_display":
-                            self.supports_agent_display = True
-                        elif t_name == "set_window_frame":
-                            self.supports_set_window_frame = True
+                    self._probe_driver_capabilities(tools_res)
                 except Exception:
                     pass
-            if (
-                isinstance(srv_info, Mapping)
-                and srv_info.get("name") == "cua-driver"
-                and self._env.get("AGY_CUA_JEV_LEGACY_CURSOR") != "1"
-            ):
-                target_session = self.session_id or "implicit"
-                try:
-                    self._request_unlocked(
-                        "tools/call",
-                        {
-                            "name": "start_session",
-                            "arguments": {
-                                "session": target_session,
-                                "cursor_motion": {
-                                    "timing": "fixed",
-                                    "glide_duration_ms": 1,
-                                    "dwell_after_click_ms": 0,
-                                },
-                                "cursor_theme": {"reduced_motion": "on"},
-                            },
-                        },
-                        timeout_s=min(1.0, max(0.001, startup_deadline - time.monotonic())),
-                    )
-                    self._request_unlocked(
-                        "tools/call",
-                        {
-                            "name": "set_agent_cursor_enabled",
-                            "arguments": {"session": target_session, "enabled": False},
-                        },
-                        timeout_s=min(1.0, max(0.001, startup_deadline - time.monotonic())),
-                    )
-                    if self.session_id:
-                        self._session_active = True
-                except Exception:
-                    pass
+                self._configure_session_cursor_unlocked(startup_deadline)
         except Exception:
             self._reset_unlocked()
             raise
@@ -6037,6 +6403,10 @@ TOOLS = [
                     "type": "boolean",
                     "description": "When true, queries same-PID windows before and after dispatch to discover newly opened modals/dialogs.",
                 },
+                "allow_secure_input": {
+                    "type": "boolean",
+                    "description": "Explicit opt-in to bypass the local pre-delivery Secure Event Input keystroke guard.",
+                },
                 "candidates": {
                     "type": "array",
                     "description": (
@@ -6172,6 +6542,10 @@ TOOLS = [
                         "otherwise each step takes a fresh read."
                     ),
                 },
+                "allow_secure_input": {
+                    "type": "boolean",
+                    "description": "Explicit opt-in to bypass the local pre-delivery Secure Event Input keystroke guard for steps in this batch.",
+                },
                 "steps": {
                     "type": "array",
                     "minItems": 1,
@@ -6214,6 +6588,7 @@ TOOLS = [
                             },
                             "expected_snapshot_id": {"type": "string", "pattern": "^s[0-9a-f]{8,}$"},
                             "expected_ui_tree_revision": {"type": "integer", "minimum": 0},
+                            "allow_secure_input": {"type": "boolean"},
                             "candidates": {"type": "array", "items": {"type": "object"}},
                             "expected_postcondition": EXPECTED_POSTCONDITION_SCHEMA,
                         },
@@ -6343,6 +6718,16 @@ class JevMcpServer:
         self._visual_snapshots: dict[tuple[int, int], str] = {}
         self._visual_snapshot_targets: dict[str, tuple[int, int]] = {}
         self._snapshot_targets: dict[str, tuple[int, int]] = {}
+        self._display_generations: dict[tuple[int, int] | str, int] = {}
+        self._captured_monotonic_ns: dict[tuple[int, int] | str, int] = {}
+        self._visual_snapshot_display_generations: dict[tuple[int, int], int] = {}
+        self._visual_snapshot_interruption_revisions: dict[tuple[int, int], int] = {}
+        self._last_security_state: dict[str, Any] = {}
+        self._last_interruption_revision: int | None = None
+        self._target_interruption_revisions: dict[tuple[int, int], int] = {}
+        self._interruption_gate: dict[str, Any] | None = None
+        self._interruption_cleared_visual_targets: set[tuple[int, int]] = set()
+        self._interruption_cleared_obs_targets: set[tuple[int, int]] = set()
         self._inflight_lock = threading.Lock()
         self._inflight_requests: dict[tuple[type, Any], dict[str, Any]] = {}
         self._shutdown_event = threading.Event()
@@ -6363,6 +6748,344 @@ class JevMcpServer:
             return
         if ev.wait(timeout=delay_s) or ev.is_set():
             raise _RequestCancelledError("request cancelled by client")
+
+    def _record_observation_macos_state(
+        self,
+        target: tuple[int, int] | str,
+        obs: Mapping[str, Any],
+        *,
+        from_jev_observe: bool = False,
+        visual_snapshot: bool = False,
+    ) -> None:
+        disp_gen = _parse_nonneg_int(obs.get("display_generation"))
+        if disp_gen is not None:
+            self._display_generations[target] = disp_gen
+        if visual_snapshot and isinstance(target, tuple):
+            if disp_gen is not None:
+                self._visual_snapshot_display_generations[target] = disp_gen
+            else:
+                self._visual_snapshot_display_generations.pop(target, None)
+        cap_ns = _parse_nonneg_int(obs.get("captured_monotonic_ns"))
+        if cap_ns is not None:
+            self._captured_monotonic_ns[target] = cap_ns
+
+        sei_enabled = _parse_optional_bool(obs.get("secure_event_input_enabled"))
+        sei_pid = _parse_positive_int(obs.get("secure_event_input_pid"))
+        im_state = _parse_optional_bool(obs.get("input_monitoring"))
+        if sei_enabled is not None:
+            self._last_security_state["secure_event_input_enabled"] = sei_enabled
+            self._last_security_state["secure_event_input_pid"] = sei_pid
+        elif sei_pid is not None:
+            self._last_security_state["secure_event_input_pid"] = sei_pid
+        if im_state is not None:
+            self._last_security_state["input_monitoring"] = im_state
+
+        int_rev = _parse_nonneg_int(obs.get("interruption_revision"))
+        if int_rev is not None:
+            self._last_interruption_revision = int_rev
+            if isinstance(target, tuple):
+                self._target_interruption_revisions[target] = int_rev
+            if visual_snapshot and isinstance(target, tuple):
+                self._visual_snapshot_interruption_revisions[target] = int_rev
+
+        if from_jev_observe and self._interruption_gate is not None:
+            gate_rev = _parse_nonneg_int(self._interruption_gate.get("interruption_revision"))
+            rev_satisfied = (
+                (int_rev is not None and int_rev >= gate_rev)
+                if gate_rev is not None
+                else True
+            )
+            if rev_satisfied and isinstance(target, tuple):
+                self._interruption_cleared_obs_targets.add(target)
+                if visual_snapshot:
+                    self._interruption_cleared_visual_targets.add(target)
+
+    def _is_coordinate_blocked_by_interruption(self, pid: int, window_id: int) -> bool:
+        return (
+            self._interruption_gate is not None
+            and (pid, window_id) not in self._interruption_cleared_visual_targets
+        )
+
+    def _is_chain_blocked_by_interruption(self, pid: int, window_id: int) -> bool:
+        return (
+            self._interruption_gate is not None
+            and (pid, window_id) not in self._interruption_cleared_obs_targets
+        )
+
+    def record_desktop_observation(
+        self,
+        driver_result: Mapping[str, Any],
+        *,
+        from_observe: bool = True,
+    ) -> dict[str, Any]:
+        """Record Slice 1-3 metadata from a get_desktop_state observation under target 'desktop'."""
+        meta = extract_desktop_observation_metadata(driver_result)
+        self._record_observation_macos_state("desktop", meta, from_jev_observe=from_observe)
+        return meta
+
+    def _handle_interruption_state(self, code: str, details: Mapping[str, Any]) -> None:
+        """Evict cached observations/snapshots/tokens and arm post-interruption reobserve gate."""
+        self._last_observations.clear()
+        self._visual_snapshots.clear()
+        self._window_token_cache.clear()
+        self._visual_snapshot_display_generations.clear()
+        self._visual_snapshot_interruption_revisions.clear()
+        self._interruption_cleared_visual_targets.clear()
+        self._interruption_cleared_obs_targets.clear()
+        int_rev = _parse_nonneg_int(details.get("interruption_revision"))
+        if int_rev is not None:
+            self._last_interruption_revision = int_rev
+        self._interruption_gate = {
+            "code": code,
+            "interruption_revision": int_rev,
+            "interruption_kind": details.get("interruption_kind"),
+            "cooldown_remaining_ms": details.get("cooldown_remaining_ms"),
+        }
+        if code == "double_escape_abort":
+            self.accounting.halted = True
+            self.accounting.halt_reason = "double_escape_abort"
+
+    def _attach_macos_dispatch_fences(
+        self,
+        driver: Any,
+        actual_driver_tool: str,
+        driver_args: dict[str, Any],
+        pre_obs: Mapping[str, Any],
+        *,
+        target: tuple[int, int],
+    ) -> None:
+        """Forward display_generation and interruption_revision fences only to tools that advertise them."""
+        dg_tools = getattr(driver, "_display_generation_tools", None)
+        can_send_dg = (
+            actual_driver_tool in dg_tools
+            if isinstance(dg_tools, (set, frozenset))
+            else (
+                actual_driver_tool in DISPLAY_GENERATION_TOOLS
+                and getattr(driver, "supports_display_generation", False) is True
+            )
+        )
+        if can_send_dg:
+            disp_gen = _parse_nonneg_int(pre_obs.get("display_generation"))
+            if disp_gen is None:
+                disp_gen = self._display_generations.get(target)
+            if disp_gen is not None:
+                driver_args["display_generation"] = disp_gen
+
+        ir_tools = getattr(driver, "_interruption_revision_tools", None)
+        can_send_ir = (
+            actual_driver_tool in ir_tools
+            if isinstance(ir_tools, (set, frozenset))
+            else (
+                actual_driver_tool in UI_TREE_REVISION_TOOLS
+                and getattr(driver, "supports_interruption_revision", False) is True
+            )
+        )
+        if can_send_ir:
+            int_rev = _parse_nonneg_int(pre_obs.get("interruption_revision"))
+            if int_rev is None:
+                int_rev = self._target_interruption_revisions.get(target)
+            if int_rev is None:
+                int_rev = self._last_interruption_revision
+            if int_rev is not None:
+                driver_args["interruption_revision"] = int_rev
+
+    def _check_secure_event_input_guard(
+        self,
+        actual_driver_tool: str,
+        pre_obs: Mapping[str, Any],
+        *,
+        allow_secure_input: bool,
+    ) -> tuple[bool, int | None]:
+        """Return (should_refuse, owning_pid) before dispatching synthetic keystrokes."""
+        if actual_driver_tool not in SYNTHETIC_KEYSTROKE_TOOLS or allow_secure_input:
+            return False, None
+        obs_sei = _parse_optional_bool(pre_obs.get("secure_event_input_enabled"))
+        if obs_sei is True:
+            return True, _parse_positive_int(pre_obs.get("secure_event_input_pid"))
+        if obs_sei is False:
+            return False, None
+        if self._last_security_state.get("secure_event_input_enabled") is True:
+            return True, _parse_positive_int(self._last_security_state.get("secure_event_input_pid"))
+        return False, None
+
+    def _augment_status_macos_state(self, status_payload: dict[str, Any]) -> dict[str, Any]:
+        """Surface tracked Slice 1-4 display, security, preemption, and cursor metadata on jev_status."""
+        if self._display_generations:
+            latest_key = next(reversed(self._display_generations))
+            status_payload["display_generation"] = self._display_generations[latest_key]
+            status_payload["display_generations"] = {
+                (f"{k[0]}:{k[1]}" if isinstance(k, tuple) else str(k)): v
+                for k, v in self._display_generations.items()
+            }
+        if self._captured_monotonic_ns:
+            latest_cap_key = next(reversed(self._captured_monotonic_ns))
+            status_payload["captured_monotonic_ns"] = self._captured_monotonic_ns[latest_cap_key]
+        for sec_k in ("secure_event_input_enabled", "secure_event_input_pid", "input_monitoring"):
+            if sec_k in self._last_security_state:
+                status_payload[sec_k] = self._last_security_state[sec_k]
+        if self._last_interruption_revision is not None:
+            status_payload["interruption_revision"] = self._last_interruption_revision
+        if self._interruption_gate is not None:
+            status_payload["reobserve_required_after_interruption"] = True
+            status_payload["interruption_gate"] = dict(self._interruption_gate)
+        drv = self._driver_client
+        cursor_mode = (
+            getattr(drv, "active_cursor_mode", None)
+            if drv is not None
+            else resolve_cursor_mode(self.env)
+        )
+        status_payload["cursor_mode"] = cursor_mode or resolve_cursor_mode(self.env)
+        return status_payload
+
+    def _build_preemption_gate_step_refusal(
+        self,
+        *,
+        pid: int,
+        window_id: int,
+        step_started: float,
+        obs_ms: float = 0.0,
+        pre_obs: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        gate = self._interruption_gate or {}
+        int_rev = gate.get("interruption_revision")
+        if int_rev is None and isinstance(pre_obs, Mapping):
+            int_rev = pre_obs.get("interruption_revision")
+        payload = _with_delivery(
+            {
+                "schema": "agy_cua.jev_step_v1",
+                "status": "reobserve_required_after_interruption",
+                "error_code": "reobserve_required_after_interruption",
+                "refusal_code": "reobserve_required_after_interruption",
+                "verification_outcome": "not_executed",
+                "reason": (
+                    "reobserve_required_after_interruption: fresh jev_observe required after "
+                    f"{gate.get('code') or 'interruption'} before coordinate-addressed action"
+                ),
+                "pid": pid,
+                "window_id": window_id,
+                "session_id": self.session_id,
+                "interruption_revision": int_rev,
+                "interruption_kind": gate.get("interruption_kind"),
+                "cooldown_remaining_ms": gate.get("cooldown_remaining_ms"),
+                **(
+                    {"pre_snapshot_id": pre_obs.get("snapshot_id"), "pre_ui_tree_revision": pre_obs.get("ui_tree_revision")}
+                    if isinstance(pre_obs, Mapping)
+                    else {}
+                ),
+                "verified": False,
+                "action_dispatched": False,
+                "uncertain_side_effect": False,
+                "timings_ms": {
+                    "observe_ms": obs_ms,
+                    "provider_ms": 0.0,
+                    "dispatch_ms": 0.0,
+                    "verify_ms": 0.0,
+                    "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
+                },
+                "accounting": self.accounting.to_dict(),
+            },
+            delivery="not_sent",
+            retry="after_reobserve",
+        )
+        self._record_trace(payload)
+        return _format_tool_result(payload, is_error=True)
+
+    def _build_driver_refusal_response(
+        self,
+        *,
+        dispatch_res: Mapping[str, Any],
+        dispatch_text: str,
+        refusal_code: str | None,
+        pid: int,
+        window_id: int,
+        pre_obs: Mapping[str, Any],
+        obs_disclosure: Mapping[str, Any],
+        authorized: Mapping[str, Any],
+        sanitized_args: Mapping[str, Any],
+        decision: Mapping[str, Any],
+        reranked: bool,
+        auto_drilled: bool,
+        obs_ms: float,
+        provider_ms: float,
+        dispatch_ms: float,
+        step_started: float,
+    ) -> dict[str, Any]:
+        extra_fields: dict[str, Any] = {}
+        refusal_retry = "safe"
+        if refusal_code == "stale_revision":
+            refusal_status = "stale_revision"
+        elif refusal_code == "stale_display_frame":
+            self._visual_snapshots.pop((pid, window_id), None)
+            self._visual_snapshot_display_generations.pop((pid, window_id), None)
+            self._display_generations.pop((pid, window_id), None)
+            refusal_status = "stale_display_frame"
+            extra_fields["error_code"] = "stale_display_frame"
+        elif refusal_code == "secure_event_input_active":
+            sec = _extract_security_refusal_details(dispatch_res)
+            sei_pid = sec.get("secure_event_input_pid")
+            self._last_security_state["secure_event_input_enabled"] = True
+            self._last_security_state["secure_event_input_pid"] = sei_pid
+            refusal_status = "secure_event_input_active"
+            extra_fields["error_code"] = "secure_event_input_active"
+            extra_fields["secure_event_input_enabled"] = True
+            extra_fields["secure_event_input_pid"] = sei_pid
+        elif refusal_code == "input_monitoring_missing":
+            self._last_security_state["input_monitoring"] = False
+            refusal_status = "input_monitoring_missing"
+            extra_fields["error_code"] = "input_monitoring_missing"
+            extra_fields["input_monitoring"] = False
+        elif refusal_code in PREEMPTION_REFUSAL_CODES:
+            details = _extract_preemption_details(dispatch_res)
+            self._handle_interruption_state(refusal_code, details)
+            refusal_status = refusal_code
+            refusal_retry = "unsafe" if refusal_code == "double_escape_abort" else "after_reobserve"
+            extra_fields["error_code"] = refusal_code
+            extra_fields["interruption_revision"] = details["interruption_revision"]
+            extra_fields["interruption_kind"] = details["interruption_kind"]
+            extra_fields["cooldown_remaining_ms"] = details["cooldown_remaining_ms"]
+        else:
+            refusal_status = "dispatch_refused"
+
+        payload = _with_delivery(
+            {
+                "schema": "agy_cua.jev_step_v1",
+                "status": refusal_status,
+                "verification_outcome": "not_executed",
+                "reason": dispatch_text or f"Driver refused pre-delivery ({refusal_code or 'refused'})",
+                "refusal_code": refusal_code,
+                **extra_fields,
+                "pid": pid,
+                "window_id": window_id,
+                "session_id": self.session_id,
+                "pre_snapshot_id": pre_obs["snapshot_id"],
+                "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
+                **obs_disclosure,
+                "selected_id": authorized["id"],
+                "dispatched_tool": authorized["tool"],
+                "dispatched_arguments": sanitized_args,
+                "returned_model": decision.get("returned_model"),
+                "confidence": decision.get("confidence"),
+                "probabilities": decision.get("probabilities"),
+                **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
+                "reranked": reranked,
+                "auto_drilled": auto_drilled,
+                "verified": False,
+                "action_dispatched": False,
+                "uncertain_side_effect": False,
+                "timings_ms": {
+                    "observe_ms": obs_ms,
+                    "provider_ms": provider_ms,
+                    "dispatch_ms": dispatch_ms,
+                    "verify_ms": 0.0,
+                    "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
+                },
+                "accounting": self.accounting.to_dict(),
+            },
+            delivery="not_sent",
+            retry=refusal_retry,
+        )
+        self._record_trace(payload)
+        return _format_tool_result(payload, is_error=True)
 
     def _update_window_token_cache(self, pid: int, window_id: int, obs: Mapping[str, Any]) -> None:
         snap_id = obs.get("snapshot_id")
@@ -6800,20 +7523,20 @@ class JevMcpServer:
             )
 
         if self.accounting.halted:
+            halt_reason = self.accounting.halt_reason or "session_halted"
+            halt_retry = "unsafe" if halt_reason == "double_escape_abort" else "safe"
+            halt_payload = {
+                "schema": "agy_cua.jev_step_v1",
+                "status": "halted",
+                "reason": halt_reason,
+                **({"error_code": "double_escape_abort"} if halt_reason == "double_escape_abort" else {}),
+                "session_id": self.session_id,
+                "action_dispatched": False,
+                "uncertain_side_effect": False,
+                "accounting": self.accounting.to_dict(),
+            }
             return _format_tool_result(
-                _with_delivery(
-                    {
-                        "schema": "agy_cua.jev_step_v1",
-                        "status": "halted",
-                        "reason": self.accounting.halt_reason or "session_halted",
-                        "session_id": self.session_id,
-                        "action_dispatched": False,
-                        "uncertain_side_effect": False,
-                        "accounting": self.accounting.to_dict(),
-                    },
-                    delivery="not_sent",
-                    retry="safe",
-                ),
+                _with_delivery(halt_payload, delivery="not_sent", retry=halt_retry),
                 is_error=True,
             )
 
@@ -6972,7 +7695,22 @@ class JevMcpServer:
                 is_error=True,
             )
 
+        allow_secure_input = False
+        if "allow_secure_input" in args and args["allow_secure_input"] is not None:
+            if not isinstance(args["allow_secure_input"], bool):
+                return _format_tool_result(
+                    _with_delivery({"schema": "agy_cua.jev_step_v1", "status": "refused", "reason": "invalid_allow_secure_input", "action_dispatched": False, "uncertain_side_effect": False}, delivery="not_sent", retry="safe"),
+                    is_error=True,
+                )
+            allow_secure_input = args["allow_secure_input"]
+
         raw_cands = args.get("candidates")
+        if self._is_coordinate_blocked_by_interruption(pid, window_id) and _candidates_use_coordinates(raw_cands):
+            return self._build_preemption_gate_step_refusal(
+                pid=pid,
+                window_id=window_id,
+                step_started=step_started,
+            )
         if mode == "deterministic":
             if not isinstance(raw_cands, list) or len(raw_cands) != 1:
                 return _format_tool_result(
@@ -7039,14 +7777,9 @@ class JevMcpServer:
             return remaining_timeout_s(base_ms / 1000.0)
 
         # Stage 1: Observe target window via cua-driver (text-only to Jev; anchor window screenshot in driver session only if a candidate uses window-local pixels)
-        needs_pixel_anchor = False
-        if isinstance(raw_cands, list):
-            for item in raw_cands:
-                if isinstance(item, Mapping):
-                    sub = item.get("arguments") if isinstance(item.get("arguments"), Mapping) else item
-                    if any(k in sub for k in ("x", "y", "from_x", "from_y", "to_x", "to_y")):
-                        needs_pixel_anchor = True
-                        break
+        needs_pixel_anchor = _candidates_use_coordinates(raw_cands)
+        if self._is_chain_blocked_by_interruption(pid, window_id):
+            _chained_obs = None
         obs_started = time.perf_counter()
         if _chained_obs is not None and not needs_pixel_anchor:
             try:
@@ -7180,6 +7913,75 @@ class JevMcpServer:
                     self._last_observations[(pid, window_id)] = pre_obs
                 self._snapshot_targets[pre_obs["snapshot_id"]] = (pid, window_id)
                 self._update_window_token_cache(pid, window_id, pre_obs)
+                prev_vis_disp_gen = self._visual_snapshot_display_generations.get((pid, window_id))
+                pre_disp_gen = _parse_nonneg_int(pre_obs.get("display_generation"))
+                prev_vis_int_rev = self._visual_snapshot_interruption_revisions.get((pid, window_id))
+                pre_int_rev = _parse_nonneg_int(pre_obs.get("interruption_revision"))
+                self._record_observation_macos_state((pid, window_id), pre_obs)
+                if (
+                    needs_pixel_anchor
+                    and prev_vis_disp_gen is not None
+                    and pre_disp_gen is not None
+                    and pre_disp_gen != prev_vis_disp_gen
+                ):
+                    self._visual_snapshots.pop((pid, window_id), None)
+                    self._visual_snapshot_display_generations.pop((pid, window_id), None)
+                    self._display_generations.pop((pid, window_id), None)
+                    release_if_unowned()
+                    obs_ms_stale = round((time.perf_counter() - obs_started) * 1000, 2)
+                    stale_payload = _with_delivery(
+                        {
+                            "schema": "agy_cua.jev_step_v1",
+                            "status": "stale_display_frame",
+                            "error_code": "stale_display_frame",
+                            "refusal_code": "stale_display_frame",
+                            "verification_outcome": "not_executed",
+                            "reason": (
+                                f"stale_display_frame: visual snapshot captured at display_generation={prev_vis_disp_gen}, "
+                                f"current display_generation={pre_disp_gen}"
+                            ),
+                            "pid": pid,
+                            "window_id": window_id,
+                            "session_id": self.session_id,
+                            "pre_snapshot_id": pre_obs["snapshot_id"],
+                            "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
+                            "expected_display_generation": prev_vis_disp_gen,
+                            "pre_display_generation": pre_disp_gen,
+                            "verified": False,
+                            "action_dispatched": False,
+                            "uncertain_side_effect": False,
+                            "timings_ms": {
+                                "observe_ms": obs_ms_stale,
+                                "provider_ms": 0.0,
+                                "dispatch_ms": 0.0,
+                                "verify_ms": 0.0,
+                                "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
+                            },
+                            "accounting": self.accounting.to_dict(),
+                        },
+                        delivery="not_sent",
+                        retry="safe",
+                    )
+                    self._record_trace(stale_payload)
+                    return _format_tool_result(stale_payload, is_error=True)
+                if (
+                    needs_pixel_anchor
+                    and prev_vis_int_rev is not None
+                    and pre_int_rev is not None
+                    and pre_int_rev > prev_vis_int_rev
+                ):
+                    self._handle_interruption_state(
+                        "reobserve_required_after_interruption",
+                        {"interruption_revision": pre_int_rev, "interruption_kind": "interruption_revision_advanced"},
+                    )
+                    release_if_unowned()
+                    return self._build_preemption_gate_step_refusal(
+                        pid=pid,
+                        window_id=window_id,
+                        step_started=step_started,
+                        obs_ms=round((time.perf_counter() - obs_started) * 1000, 2),
+                        pre_obs=pre_obs,
+                    )
             except _RequestCancelledError:
                 release_if_unowned()
                 raise
@@ -7971,10 +8773,72 @@ class JevMcpServer:
             and getattr(driver, "supports_ui_tree_revision", None) is not False
         ):
             driver_args["ui_tree_revision"] = pre_rev
+        self._attach_macos_dispatch_fences(
+            driver,
+            actual_driver_tool,
+            driver_args,
+            pre_obs,
+            target=(pid, window_id),
+        )
         sanitized_args = {
             k: ("<redacted>" if k in {"text", "value"} else v)
             for k, v in driver_args.items()
         }
+        sei_blocked, sei_pid = self._check_secure_event_input_guard(
+            actual_driver_tool,
+            pre_obs,
+            allow_secure_input=allow_secure_input,
+        )
+        if sei_blocked:
+            release_if_unowned()
+            sei_reason = (
+                f"secure_event_input_active: macOS Secure Event Input is active (pid={sei_pid}); "
+                f"refusing synthetic keystroke tool {actual_driver_tool!r}"
+                if sei_pid is not None
+                else f"secure_event_input_active: macOS Secure Event Input is active; refusing synthetic keystroke tool {actual_driver_tool!r}"
+            )
+            payload = _with_delivery(
+                {
+                    "schema": "agy_cua.jev_step_v1",
+                    "status": "secure_event_input_active",
+                    "error_code": "secure_event_input_active",
+                    "refusal_code": "secure_event_input_active",
+                    "verification_outcome": "not_executed",
+                    "reason": sei_reason,
+                    "secure_event_input_enabled": True,
+                    "secure_event_input_pid": sei_pid,
+                    "pid": pid,
+                    "window_id": window_id,
+                    "session_id": self.session_id,
+                    "pre_snapshot_id": pre_obs["snapshot_id"],
+                    "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
+                    **obs_disclosure,
+                    "selected_id": authorized["id"],
+                    "dispatched_tool": authorized["tool"],
+                    "dispatched_arguments": sanitized_args,
+                    "returned_model": decision.get("returned_model"),
+                    "confidence": decision.get("confidence"),
+                    "probabilities": decision.get("probabilities"),
+                    **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
+                    "reranked": reranked,
+                    "auto_drilled": auto_drilled,
+                    "verified": False,
+                    "action_dispatched": False,
+                    "uncertain_side_effect": False,
+                    "timings_ms": {
+                        "observe_ms": obs_ms,
+                        "provider_ms": provider_ms,
+                        "dispatch_ms": 0.0,
+                        "verify_ms": 0.0,
+                        "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
+                    },
+                    "accounting": self.accounting.to_dict(),
+                },
+                delivery="not_sent",
+                retry="safe",
+            )
+            self._record_trace(payload)
+            return _format_tool_result(payload, is_error=True)
         try:
             dispatch_timeout_s = remaining_timeout_s(driver.timeout_ms / 1000.0)
         except TimeoutError as exc:
@@ -8072,6 +8936,8 @@ class JevMcpServer:
             already_in_target_state = cur_cb_bool == desired_cb_bool
 
         self._visual_snapshots.pop((pid, window_id), None)
+        self._visual_snapshot_display_generations.pop((pid, window_id), None)
+        self._visual_snapshot_interruption_revisions.pop((pid, window_id), None)
         self._window_token_cache.pop((pid, window_id), None)
         if already_in_target_state is True:
             action_dispatched = False
@@ -8091,51 +8957,29 @@ class JevMcpServer:
                 dispatch_text = "".join(
                     c.get("text", "") for c in (dispatch_res.get("content") or []) if isinstance(c, Mapping)
                 ).strip()
-                if dispatch_res.get("isError"):
+                if _is_driver_error_or_refusal(dispatch_res):
                     before_send, refusal_code = _classify_driver_dispatch_refusal(dispatch_res)
                     if before_send:
                         dispatch_ms = round((time.perf_counter() - dispatch_started) * 1000, 2)
                         release_if_unowned()
-                        refusal_status = "stale_revision" if refusal_code == "stale_revision" else "dispatch_refused"
-                        payload = _with_delivery(
-                            {
-                                "schema": "agy_cua.jev_step_v1",
-                                "status": refusal_status,
-                                "verification_outcome": "not_executed",
-                                "reason": dispatch_text or f"Driver refused pre-delivery ({refusal_code or 'refused'})",
-                                "refusal_code": refusal_code,
-                                "pid": pid,
-                                "window_id": window_id,
-                                "session_id": self.session_id,
-                                "pre_snapshot_id": pre_obs["snapshot_id"],
-                                "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
-                                **obs_disclosure,
-                                "selected_id": authorized["id"],
-                                "dispatched_tool": authorized["tool"],
-                                "dispatched_arguments": sanitized_args,
-                                "returned_model": decision.get("returned_model"),
-                                "confidence": decision.get("confidence"),
-                                "probabilities": decision.get("probabilities"),
-                                **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
-                                "reranked": reranked,
-                                "auto_drilled": auto_drilled,
-                                "verified": False,
-                                "action_dispatched": False,
-                                "uncertain_side_effect": False,
-                                "timings_ms": {
-                                    "observe_ms": obs_ms,
-                                    "provider_ms": provider_ms,
-                                    "dispatch_ms": dispatch_ms,
-                                    "verify_ms": 0.0,
-                                    "total_ms": round((time.perf_counter() - step_started) * 1000, 2),
-                                },
-                                "accounting": self.accounting.to_dict(),
-                            },
-                            delivery="not_sent",
-                            retry="safe",
+                        return self._build_driver_refusal_response(
+                            dispatch_res=dispatch_res,
+                            dispatch_text=dispatch_text,
+                            refusal_code=refusal_code,
+                            pid=pid,
+                            window_id=window_id,
+                            pre_obs=pre_obs,
+                            obs_disclosure=obs_disclosure,
+                            authorized=authorized,
+                            sanitized_args=sanitized_args,
+                            decision=decision,
+                            reranked=reranked,
+                            auto_drilled=auto_drilled,
+                            obs_ms=obs_ms,
+                            provider_ms=provider_ms,
+                            dispatch_ms=dispatch_ms,
+                            step_started=step_started,
                         )
-                        self._record_trace(payload)
-                        return _format_tool_result(payload, is_error=True)
                     raise RuntimeError(dispatch_text or "Driver tool returned isError=true")
             except _RequestCancelledError as exc:
                 dispatch_ms = round((time.perf_counter() - dispatch_started) * 1000, 2)
@@ -8358,6 +9202,7 @@ class JevMcpServer:
                         enrich_descriptions=not self.v1_compat,
                     )
                 self._update_window_token_cache(pid, window_id, obs_p)
+                self._record_observation_macos_state((pid, window_id), obs_p)
                 return obs_p
 
             def _checkbox_matches_desired(obs_check: Mapping[str, Any]) -> bool:
@@ -8667,6 +9512,12 @@ class JevMcpServer:
                 "post_snapshot_id": post_obs["snapshot_id"],
                 "pre_ui_tree_revision": pre_obs.get("ui_tree_revision"),
                 "post_ui_tree_revision": post_obs.get("ui_tree_revision"),
+                **({"pre_display_generation": pre_obs.get("display_generation")} if pre_obs.get("display_generation") is not None else {}),
+                **({"post_display_generation": post_obs.get("display_generation")} if post_obs.get("display_generation") is not None else {}),
+                **({"pre_captured_monotonic_ns": pre_obs.get("captured_monotonic_ns")} if pre_obs.get("captured_monotonic_ns") is not None else {}),
+                **({"post_captured_monotonic_ns": post_obs.get("captured_monotonic_ns")} if post_obs.get("captured_monotonic_ns") is not None else {}),
+                **({"pre_interruption_revision": pre_obs.get("interruption_revision")} if pre_obs.get("interruption_revision") is not None else {}),
+                **({"post_interruption_revision": post_obs.get("interruption_revision")} if post_obs.get("interruption_revision") is not None else {}),
                 "pre_static_texts": pre_obs["static_texts"],
                 "post_static_texts": post_obs["static_texts"],
                 "discovered_windows": discovered_windows,
@@ -8926,6 +9777,14 @@ class JevMcpServer:
             self._visual_snapshot_targets[obs["snapshot_id"]] = (pid, window_id)
         elif not want_screenshot and not obs.get("query_incomplete") and not is_hierarchy_scoped:
             self._visual_snapshots.pop((pid, window_id), None)
+            self._visual_snapshot_display_generations.pop((pid, window_id), None)
+            self._visual_snapshot_interruption_revisions.pop((pid, window_id), None)
+        self._record_observation_macos_state(
+            (pid, window_id),
+            obs,
+            from_jev_observe=True,
+            visual_snapshot=bool(want_screenshot and image_blocks),
+        )
 
         payload = {
             "schema": "agy_cua.jev_observe_v1",
@@ -8935,6 +9794,12 @@ class JevMcpServer:
             "session_id": self.session_id,
             "snapshot_id": obs["snapshot_id"],
             "ui_tree_revision": obs.get("ui_tree_revision"),
+            "display_generation": obs.get("display_generation"),
+            "captured_monotonic_ns": obs.get("captured_monotonic_ns"),
+            "secure_event_input_enabled": obs.get("secure_event_input_enabled"),
+            "secure_event_input_pid": obs.get("secure_event_input_pid"),
+            "input_monitoring": obs.get("input_monitoring"),
+            "interruption_revision": obs.get("interruption_revision"),
             "app_name": obs["app_name"],
             "window_title": obs["window_title"],
             "window_bounds": obs.get("window_bounds"),
@@ -9084,6 +9949,10 @@ class JevMcpServer:
         self._visual_snapshots.pop((pid, window_id), None)
         self._last_observations.pop((pid, window_id), None)
         self._window_token_cache.pop((pid, window_id), None)
+        self._display_generations.pop((pid, window_id), None)
+        self._captured_monotonic_ns.pop((pid, window_id), None)
+        self._visual_snapshot_display_generations.pop((pid, window_id), None)
+        self._visual_snapshot_interruption_revisions.pop((pid, window_id), None)
         return {"x": tx, "y": ty, "width": tw, "height": th}
 
     def handle_agent_display(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -9097,6 +9966,24 @@ class JevMcpServer:
         if action not in {"create", "list", "remove", "move_window"}:
             return _format_tool_result(
                 _with_delivery({"schema": "agy_cua.jev_agent_display_v1", "status": "refused", "reason": "invalid_action", "session_id": self.session_id}, delivery="not_sent", retry="safe"),
+                is_error=True,
+            )
+
+        if self.accounting.halted and self.accounting.halt_reason == "double_escape_abort" and action != "list":
+            return _format_tool_result(
+                _with_delivery(
+                    {
+                        "schema": "agy_cua.jev_agent_display_v1",
+                        "status": "halted",
+                        "action": action,
+                        "reason": "double_escape_abort",
+                        "error_code": "double_escape_abort",
+                        "session_id": self.session_id,
+                        "accounting": self.accounting.to_dict(),
+                    },
+                    delivery="not_sent",
+                    retry="unsafe",
+                ),
                 is_error=True,
             )
 
@@ -9261,6 +10148,10 @@ class JevMcpServer:
                     self._window_display_map.pop(k, None)
                     self._visual_snapshots.pop(k, None)
                     self._last_observations.pop(k, None)
+                    self._display_generations.pop(k, None)
+                    self._captured_monotonic_ns.pop(k, None)
+                    self._visual_snapshot_display_generations.pop(k, None)
+                    self._visual_snapshot_interruption_revisions.pop(k, None)
                 payload = _with_delivery(
                     {
                         "schema": "agy_cua.jev_agent_display_v1",
@@ -9422,6 +10313,23 @@ class JevMcpServer:
 
     def handle_browser_prepare(self, args: Mapping[str, Any]) -> dict[str, Any]:
         self._check_cancelled()
+        if self.accounting.halted:
+            halt_reason = self.accounting.halt_reason or "session_halted"
+            halt_retry = "unsafe" if halt_reason == "double_escape_abort" else "safe"
+            payload = _with_delivery(
+                {
+                    "schema": "agy_cua.jev_browser_prepare_v1",
+                    "status": "halted",
+                    "reason": halt_reason,
+                    **({"error_code": "double_escape_abort"} if halt_reason == "double_escape_abort" else {}),
+                    "session_id": self.session_id,
+                    "accounting": self.accounting.to_dict(),
+                },
+                delivery="not_sent",
+                retry=halt_retry,
+            )
+            self._record_trace(payload)
+            return _format_tool_result(payload, is_error=True)
         try:
             validated = validate_browser_prepare_args(args if isinstance(args, Mapping) else {})
         except ValueError as exc:
@@ -9589,19 +10497,22 @@ class JevMcpServer:
                 is_error=True,
             )
         if self.accounting.halted:
+            halt_reason = self.accounting.halt_reason or "session_halted"
+            halt_retry = "unsafe" if halt_reason == "double_escape_abort" else "safe"
             return _format_tool_result(
                 _with_delivery(
                     {
                         "schema": "agy_cua.jev_browser_step_v1",
                         "status": "halted",
-                        "reason": self.accounting.halt_reason or "session_halted",
+                        "reason": halt_reason,
+                        **({"error_code": "double_escape_abort"} if halt_reason == "double_escape_abort" else {}),
                         "session_id": self.session_id,
                         "action_dispatched": False,
                         "uncertain_side_effect": False,
                         "accounting": self.accounting.to_dict(),
                     },
                     delivery="not_sent",
-                    retry="safe",
+                    retry=halt_retry,
                 ),
                 is_error=True,
             )
@@ -9947,31 +10858,46 @@ class JevMcpServer:
             dispatch_text = "".join(
                 c.get("text", "") for c in (dispatch_res.get("content") or []) if isinstance(c, Mapping)
             ).strip()
-            if dispatch_res.get("isError"):
+            if _is_driver_error_or_refusal(dispatch_res):
                 before_send, refusal_code = _classify_driver_dispatch_refusal(dispatch_res)
                 if before_send:
-                    return _format_tool_result(
-                        _with_delivery(
-                            {
-                                "schema": "agy_cua.jev_browser_step_v1",
-                                "status": "dispatch_refused",
-                                "verification_outcome": "not_executed",
-                                "reason": dispatch_text or f"browser tool refused pre-delivery ({refusal_code or 'refused'})",
-                                "refusal_code": refusal_code,
-                                "target_id": target_id,
-                                "tab_id": tab_id,
-                                "pre_snapshot_id": pre_obs["snapshot_id"],
-                                "reranked": reranked,
-                                "verified": False,
-                                "action_dispatched": False,
-                                "uncertain_side_effect": False,
-                                "accounting": self.accounting.to_dict(),
-                            },
-                            delivery="not_sent",
-                            retry="safe",
-                        ),
-                        is_error=True,
+                    extra_b: dict[str, Any] = {}
+                    b_status = "dispatch_refused"
+                    b_retry = "safe"
+                    if refusal_code in PREEMPTION_REFUSAL_CODES:
+                        details = _extract_preemption_details(dispatch_res)
+                        self._handle_interruption_state(refusal_code, details)
+                        b_status = refusal_code
+                        b_retry = "unsafe" if refusal_code == "double_escape_abort" else "after_reobserve"
+                        extra_b["error_code"] = refusal_code
+                        extra_b["interruption_revision"] = details["interruption_revision"]
+                        extra_b["interruption_kind"] = details["interruption_kind"]
+                        extra_b["cooldown_remaining_ms"] = details["cooldown_remaining_ms"]
+                    elif refusal_code in {"stale_display_frame", "secure_event_input_active", "input_monitoring_missing"}:
+                        b_status = refusal_code
+                        extra_b["error_code"] = refusal_code
+                    b_payload = _with_delivery(
+                        {
+                            "schema": "agy_cua.jev_browser_step_v1",
+                            "status": b_status,
+                            "verification_outcome": "not_executed",
+                            "reason": dispatch_text or f"browser tool refused pre-delivery ({refusal_code or 'refused'})",
+                            "refusal_code": refusal_code,
+                            **extra_b,
+                            "target_id": target_id,
+                            "tab_id": tab_id,
+                            "pre_snapshot_id": pre_obs["snapshot_id"],
+                            "reranked": reranked,
+                            "verified": False,
+                            "action_dispatched": False,
+                            "uncertain_side_effect": False,
+                            "accounting": self.accounting.to_dict(),
+                        },
+                        delivery="not_sent",
+                        retry=b_retry,
                     )
+                    self._record_trace(b_payload)
+                    return _format_tool_result(b_payload, is_error=True)
                 raise RuntimeError(dispatch_text or "browser tool returned isError=true")
         except _RequestCancelledError:
             self.accounting.uncertain_side_effects += 1
@@ -10213,16 +11139,29 @@ class JevMcpServer:
             return rem
 
         if self.accounting.halted:
-            return _batch_refuse({
-                "status": "halted",
-                "reason": self.accounting.halt_reason or "session_halted",
-                "total_steps": len(steps_list),
-                "completed_count": 0,
-                "completed_steps": [],
-                "failed_step": None,
-                "remaining_steps": format_remaining(0),
-                "accounting": self.accounting.to_dict(),
-            })
+            halt_reason = self.accounting.halt_reason or "session_halted"
+            halt_retry = "unsafe" if halt_reason == "double_escape_abort" else "safe"
+            halt_payload = _with_delivery(
+                {
+                    "schema": "agy_cua.jev_batch_v1",
+                    "status": "halted",
+                    "verification_outcome": "not_executed",
+                    "verified": False,
+                    "uncertain_side_effect": False,
+                    "session_id": self.session_id,
+                    "reason": halt_reason,
+                    **({"error_code": "double_escape_abort"} if halt_reason == "double_escape_abort" else {}),
+                    "total_steps": len(steps_list),
+                    "completed_count": 0,
+                    "completed_steps": [],
+                    "failed_step": None,
+                    "remaining_steps": format_remaining(0),
+                    "accounting": self.accounting.to_dict(),
+                },
+                delivery="not_sent",
+                retry=halt_retry,
+            )
+            return _format_tool_result(halt_payload, is_error=True)
 
         pid = args.get("pid")
         window_id = args.get("window_id")
@@ -10246,6 +11185,17 @@ class JevMcpServer:
                     "pid": pid,
                     "window_id": window_id,
                 })
+
+        batch_allow_secure_input = False
+        if "allow_secure_input" in args and args["allow_secure_input"] is not None:
+            if not isinstance(args["allow_secure_input"], bool):
+                return _batch_refuse({
+                    "status": "refused",
+                    "reason": "invalid_allow_secure_input",
+                    "pid": pid,
+                    "window_id": window_id,
+                })
+            batch_allow_secure_input = args["allow_secure_input"]
 
         initial_expected_snap = args.get("expected_snapshot_id")
         if initial_expected_snap is not None and (
@@ -10274,6 +11224,9 @@ class JevMcpServer:
             s_rev = step_spec.get("expected_ui_tree_revision")
             if s_rev is not None and (not isinstance(s_rev, int) or isinstance(s_rev, bool) or s_rev < 0):
                 return _batch_refuse({"status": "refused", "reason": f"step[{idx}] invalid expected_ui_tree_revision", "pid": pid, "window_id": window_id})
+            if "allow_secure_input" in step_spec and step_spec["allow_secure_input"] is not None:
+                if not isinstance(step_spec["allow_secure_input"], bool):
+                    return _batch_refuse({"status": "refused", "reason": f"step[{idx}] invalid allow_secure_input", "pid": pid, "window_id": window_id})
             s_mode = str(step_spec.get("mode") or ("deterministic" if step_spec.get("deterministic") is True else "jev")).strip()
             if s_mode not in {"jev", "deterministic"}:
                 return _batch_refuse({"status": "refused", "reason": f"step[{idx}] invalid mode={s_mode!r}", "pid": pid, "window_id": window_id})
@@ -10385,7 +11338,7 @@ class JevMcpServer:
         batch_deadline = time.monotonic() + (batch_timeout_ms / 1000.0)
         allow_drift = bool(args.get("allow_interstep_drift", False))
         chain_obs = bool(args.get("chain_observations", False))
-        chain_effective = chain_obs and allow_drift
+        chain_effective = chain_obs and allow_drift and (not self._is_chain_blocked_by_interruption(pid, window_id))
 
         completed_steps: list[dict[str, Any]] = []
         failed_step: dict[str, Any] | None = None
@@ -10456,6 +11409,10 @@ class JevMcpServer:
                 step_args["expected_snapshot_id"] = initial_expected_snap
             if "expected_ui_tree_revision" in step_spec and step_spec["expected_ui_tree_revision"] is not None:
                 step_args["expected_ui_tree_revision"] = step_spec["expected_ui_tree_revision"]
+            if "allow_secure_input" in step_spec and step_spec["allow_secure_input"] is not None:
+                step_args["allow_secure_input"] = step_spec["allow_secure_input"]
+            elif batch_allow_secure_input:
+                step_args["allow_secure_input"] = True
 
             curr_obs_scope = (
                 step_spec["query"].strip() if isinstance(step_spec.get("query"), str) else None,
@@ -10473,7 +11430,7 @@ class JevMcpServer:
             # drift; with drift protection on, take a fresh read so external changes are detected.
             use_chained_obs = (
                 prev_post_obs
-                if (chain_effective and prev_post_obs is not None and prev_obs_scope == curr_obs_scope)
+                if (chain_effective and not self._is_chain_blocked_by_interruption(pid, window_id) and prev_post_obs is not None and prev_obs_scope == curr_obs_scope)
                 else None
             )
             summary_chained = use_chained_obs is not None
@@ -10514,6 +11471,15 @@ class JevMcpServer:
                 "post_snapshot_id": step_sc.get("post_snapshot_id"),
                 "pre_ui_tree_revision": step_sc.get("pre_ui_tree_revision"),
                 "post_ui_tree_revision": step_sc.get("post_ui_tree_revision"),
+                **({"error_code": step_sc["error_code"]} if "error_code" in step_sc else {}),
+                **({"refusal_code": step_sc["refusal_code"]} if "refusal_code" in step_sc else {}),
+                **({"interruption_revision": step_sc["interruption_revision"]} if "interruption_revision" in step_sc else {}),
+                **({"interruption_kind": step_sc["interruption_kind"]} if "interruption_kind" in step_sc else {}),
+                **({"cooldown_remaining_ms": step_sc["cooldown_remaining_ms"]} if "cooldown_remaining_ms" in step_sc else {}),
+                **({"secure_event_input_enabled": step_sc["secure_event_input_enabled"]} if "secure_event_input_enabled" in step_sc else {}),
+                **({"secure_event_input_pid": step_sc["secure_event_input_pid"]} if "secure_event_input_pid" in step_sc else {}),
+                **({"pre_display_generation": step_sc["pre_display_generation"]} if "pre_display_generation" in step_sc else {}),
+                **({"post_display_generation": step_sc["post_display_generation"]} if "post_display_generation" in step_sc else {}),
                 "pre_static_texts": step_sc.get("pre_static_texts"),
                 "post_static_texts": step_sc.get("post_static_texts"),
                 "selected_id": step_sc.get("selected_id"),
@@ -10596,9 +11562,13 @@ class JevMcpServer:
         if all_verified:
             batch_delivery = "sent" if any(s.get("action_dispatched") for s in completed_steps) else "not_sent"
             batch_retry = "not_needed"
-        elif not completed_steps and (failed_step or {}).get("delivery") == "not_sent" and (failed_step or {}).get("retry") == "safe":
+        elif (
+            not completed_steps
+            and (failed_step or {}).get("delivery") == "not_sent"
+            and (failed_step or {}).get("retry") in {"safe", "after_reobserve"}
+        ):
             batch_delivery = "not_sent"
-            batch_retry = "safe"
+            batch_retry = str((failed_step or {}).get("retry") or "safe")
         elif uncertain:
             batch_delivery = "uncertain"
             batch_retry = "unsafe"
@@ -10609,10 +11579,25 @@ class JevMcpServer:
             batch_delivery = str((failed_step or {}).get("delivery") or "sent")
             batch_retry = "unsafe"
 
+        batch_extra: dict[str, Any] = {}
+        if isinstance(failed_step, Mapping):
+            for k in (
+                "error_code",
+                "refusal_code",
+                "interruption_revision",
+                "interruption_kind",
+                "cooldown_remaining_ms",
+                "secure_event_input_enabled",
+                "secure_event_input_pid",
+            ):
+                if k in failed_step:
+                    batch_extra[k] = failed_step[k]
+
         batch_payload = _with_delivery(
             {
                 "schema": "agy_cua.jev_batch_v1",
                 "status": batch_status,
+                **batch_extra,
                 "verification_outcome": batch_outcome,
                 "verified": all_verified,
                 "all_verified": all_verified,
@@ -10718,6 +11703,7 @@ class JevMcpServer:
                     route = resolve_route(self.env, self.keychain_reader)
                     status_payload = describe_status(route, self.accounting, self.env)
                     status_payload["session_id"] = self.session_id
+                    self._augment_status_macos_state(status_payload)
                     return reply(_format_tool_result(status_payload))
                 if name == "jev_observe":
                     res = self.handle_observe(arguments)

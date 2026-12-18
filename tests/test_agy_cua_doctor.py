@@ -153,6 +153,70 @@ class DoctorTest(unittest.TestCase):
                 self.assertIn("status unavailable or invalid", result.stdout)
                 self.assertNotIn("X11=true", result.stdout)
 
+    def test_mac_nonzero_permissions_exit_fails_closed(self):
+        result = self.run_doctor(
+            "Darwin",
+            json.dumps({
+                "accessibility": True,
+                "screen_recording": True,
+                "input_monitoring": True,
+                "secure_event_input_enabled": False,
+            }),
+            driver_exit=1,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL  permissions not confirmed", result.stdout)
+        self.assertNotIn("Accessibility and Screen Recording granted", result.stdout)
+        self.assertNotIn("Input Monitoring", result.stdout)
+        self.assertNotIn("Secure Event Input", result.stdout)
+
+    def test_mac_input_monitoring_and_secure_event_input_diagnostics(self):
+        # All granted + secure event input inactive -> ok lines, exit 0
+        res_ok = self.run_doctor("Darwin", json.dumps({
+            "accessibility": True,
+            "screen_recording": True,
+            "input_monitoring": True,
+            "secure_event_input_enabled": False,
+            "secure_event_input_pid": None,
+        }))
+        self.assertEqual(res_ok.returncode, 0)
+        self.assertIn("ok    Accessibility and Screen Recording granted", res_ok.stdout)
+        self.assertIn("ok    Input Monitoring granted", res_ok.stdout)
+        self.assertIn("ok    Secure Event Input inactive", res_ok.stdout)
+
+        # Input Monitoring missing + Secure Event Input active with owning pid -> warn lines, exit 0
+        res_warn = self.run_doctor("Darwin", json.dumps({
+            "accessibility": True,
+            "screen_recording": True,
+            "input_monitoring": False,
+            "secure_event_input_enabled": True,
+            "secure_event_input_pid": 4321,
+        }))
+        self.assertEqual(res_warn.returncode, 0)
+        self.assertIn("warn  Input Monitoring not granted", res_warn.stdout)
+        self.assertIn("warn  Secure Event Input active (owning pid=4321)", res_warn.stdout)
+
+        # Secure Event Input active with null owning pid -> warn with unknown pid
+        res_unknown_pid = self.run_doctor("Darwin", json.dumps({
+            "accessibility": True,
+            "screen_recording": True,
+            "secure_event_input_enabled": True,
+            "secure_event_input_pid": None,
+        }))
+        self.assertEqual(res_unknown_pid.returncode, 0)
+        self.assertIn("warn  Secure Event Input active (owning pid unknown)", res_unknown_pid.stdout)
+        self.assertNotIn("Input Monitoring", res_unknown_pid.stdout)
+
+    def test_mac_older_driver_omitting_optional_keys_stays_backward_compatible(self):
+        result = self.run_doctor("Darwin", json.dumps({
+            "accessibility": True,
+            "screen_recording": True,
+        }))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("ok    Accessibility and Screen Recording granted", result.stdout)
+        self.assertNotIn("Input Monitoring", result.stdout)
+        self.assertNotIn("Secure Event Input", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
