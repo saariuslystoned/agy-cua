@@ -45,9 +45,29 @@ doctor() {
         warn "Linux driver status unavailable or invalid"
       fi
       fail "Linux remains unqualified; reported driver status does not establish background automation readiness"
-    elif [[ "$(jq -r '.accessibility' <<<"$PERMS" 2>/dev/null)" == "true" \
-       && "$(jq -r '.screen_recording' <<<"$PERMS" 2>/dev/null)" == "true" ]]; then
-      ok "Accessibility and Screen Recording granted to com.trycua.driver"
+    elif [[ "$PERMS_EXIT" == "0" ]] && jq -e 'type == "object" and .isError != true and .ok != false' <<<"$PERMS" >/dev/null 2>&1; then
+      if jq -e '.accessibility == true and .screen_recording == true' <<<"$PERMS" >/dev/null 2>&1; then
+        ok "Accessibility and Screen Recording granted to com.trycua.driver"
+      else
+        fail "permissions not confirmed; start the daemon and grant: open -n -g -a CuaDriver --args serve && cua-driver permissions grant"
+      fi
+      IM_STATE="$(jq -r 'if (.input_monitoring | type) == "boolean" then (if .input_monitoring then "true" else "false" end) else "" end' <<<"$PERMS" 2>/dev/null)"
+      if [[ "$IM_STATE" == "true" ]]; then
+        ok "Input Monitoring granted to com.trycua.driver"
+      elif [[ "$IM_STATE" == "false" ]]; then
+        warn "Input Monitoring not granted (human preemption and double-Escape watcher require Input Monitoring)"
+      fi
+      SEI_STATE="$(jq -r 'if (.secure_event_input_enabled | type) == "boolean" then (if .secure_event_input_enabled then "true" else "false" end) else "" end' <<<"$PERMS" 2>/dev/null)"
+      if [[ "$SEI_STATE" == "false" ]]; then
+        ok "Secure Event Input inactive (synthetic keyboard injection available)"
+      elif [[ "$SEI_STATE" == "true" ]]; then
+        SEI_PID="$(jq -r 'if (.secure_event_input_pid | type) == "number" and (.secure_event_input_pid | floor == .) and .secure_event_input_pid > 0 then (.secure_event_input_pid | tostring) else "" end' <<<"$PERMS" 2>/dev/null)"
+        if [[ -n "$SEI_PID" ]]; then
+          warn "Secure Event Input active (owning pid=$SEI_PID); synthetic keystrokes will be refused until released"
+        else
+          warn "Secure Event Input active (owning pid unknown); synthetic keystrokes will be refused until released"
+        fi
+      fi
     else
       fail "permissions not confirmed; start the daemon and grant: open -n -g -a CuaDriver --args serve && cua-driver permissions grant"
     fi
