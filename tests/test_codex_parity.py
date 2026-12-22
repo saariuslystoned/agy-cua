@@ -16,6 +16,9 @@ spec = importlib.util.spec_from_loader("agy_cua_jev_mcp_parity_tests", loader)
 assert spec is not None
 jev = importlib.util.module_from_spec(spec)
 loader.exec_module(jev)
+# Isolate parity unit tests from host AGY_CUA_REFLEX settings
+jev._try_reflex_fastpath = None
+jev._reflex_tier0_block = None
 
 
 def _mock_jev_http(preferred_substrings=None):

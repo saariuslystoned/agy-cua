@@ -27,6 +27,9 @@ def load_jev_module():
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    # Isolate benchmark from host AGY_CUA_REFLEX settings
+    mod._try_reflex_fastpath = None
+    mod._reflex_tier0_block = None
     return mod
 
 
@@ -302,7 +305,23 @@ def run_benchmark() -> dict[str, Any]:
     step_latencies_ms: list[float] = []
     total_payload_bytes = 0
     total_round_trips = 0
+    total_driver_calls = 0
     total_provider_calls = 0
+
+    class _CountingDriver:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def call_tool(self, name, args, **kwargs):
+            nonlocal total_driver_calls
+            total_driver_calls += 1
+            return self._inner.call_tool(name, args, **kwargs)
+
+        def close(self):
+            return self._inner.close()
 
     # --- 1. Dense AX + Browser DOM parse micro-benchmark (5 runs median) ---
     dense_raw = build_dense_enterprise_tree(table_rows=420)
@@ -405,7 +424,7 @@ def run_benchmark() -> dict[str, Any]:
             env={"TYPESAFE_API_KEY": "bench-test-key", "AGY_CUA_JEV_STATE_FILE": os.path.join(td, "s1.json")},
             keychain_reader=lambda _: None,
             http_post=make_deterministic_jev_http(["refresh"]),
-            driver_client=drv,
+            driver_client=_CountingDriver(drv),
         )
         try:
             obs_res = srv.handle_observe({"pid": 4242, "window_id": 501, "discover_windows": False})
@@ -479,7 +498,7 @@ def run_benchmark() -> dict[str, Any]:
             env={"TYPESAFE_API_KEY": "bench-test-key", "AGY_CUA_JEV_STATE_FILE": os.path.join(td, "s2.json")},
             keychain_reader=lambda _: None,
             http_post=make_deterministic_jev_http(["apply changes"]),
-            driver_client=drv,
+            driver_client=_CountingDriver(drv),
         )
         try:
             t0 = time.perf_counter()
@@ -574,7 +593,7 @@ def run_benchmark() -> dict[str, Any]:
             env={"TYPESAFE_API_KEY": "bench-test-key", "AGY_CUA_JEV_STATE_FILE": os.path.join(td, "s3.json")},
             keychain_reader=lambda _: None,
             http_post=make_deterministic_jev_http(["allow sync", "start sync"]),
-            driver_client=drv,
+            driver_client=_CountingDriver(drv),
         )
         try:
             res = srv.handle_step({
@@ -669,7 +688,7 @@ def run_benchmark() -> dict[str, Any]:
             env={"TYPESAFE_API_KEY": "bench-test-key", "AGY_CUA_JEV_STATE_FILE": os.path.join(td, "s4.json")},
             keychain_reader=lambda _: None,
             http_post=make_deterministic_jev_http(),
-            driver_client=drv,
+            driver_client=_CountingDriver(drv),
         )
         try:
             t0 = time.perf_counter()
@@ -750,7 +769,7 @@ def run_benchmark() -> dict[str, Any]:
             env={"TYPESAFE_API_KEY": "bench-test-key", "AGY_CUA_JEV_STATE_FILE": os.path.join(td, "s5.json")},
             keychain_reader=lambda _: None,
             http_post=make_deterministic_jev_http(["next"]),
-            driver_client=drv,
+            driver_client=_CountingDriver(drv),
         )
         try:
             settle_ok = True
@@ -826,7 +845,7 @@ def run_benchmark() -> dict[str, Any]:
             env={"TYPESAFE_API_KEY": "bench-test-key", "AGY_CUA_JEV_STATE_FILE": os.path.join(td, "s6.json")},
             keychain_reader=lambda _: None,
             http_post=make_deterministic_jev_http(),
-            driver_client=drv,
+            driver_client=_CountingDriver(drv),
         )
         try:
             # 7a: Stale-ref recovery + state_diff on jev_browser_step
@@ -1001,16 +1020,17 @@ def run_benchmark() -> dict[str, Any]:
     settle_median_ms = round(statistics.median(settle_times_ms), 3)
     stdio_median_ms = round(statistics.median(stdio_times), 3)
 
-    # Failed scenarios require outer-LLM retry turns (+2 observation round trips each)
+    # Measure actual driver calls separately from synthetic failure penalty
     failed_scenarios = total_scenarios - passed_count
-    effective_round_trips = total_round_trips + failed_scenarios * 2
+    failure_penalty_round_trips = failed_scenarios * 2
+    scored_round_trips = total_round_trips + failure_penalty_round_trips
 
     # Composite score (0..1000, higher is better)
     score_reliability = 400.0 * (parity_pass_rate / 100.0)
     score_latency = 220.0 / (1.0 + (0.5 * median_step_ms + 0.5 * settle_median_ms) / 25.0)
     score_parse = 140.0 / (1.0 + dense_parse_ms / 15.0)
     score_payload = 140.0 / (1.0 + total_payload_bytes / 20000.0)
-    score_roundtrips = 100.0 * min(1.0, 26.0 / max(1, effective_round_trips))
+    score_roundtrips = 100.0 * min(1.0, 26.0 / max(1, scored_round_trips))
     composite_score = round(
         score_reliability + score_latency + score_parse + score_payload + score_roundtrips,
         2,
@@ -1027,7 +1047,9 @@ def run_benchmark() -> dict[str, Any]:
         "stdio_step_ms": stdio_median_ms,
         "dense_parse_ms": dense_parse_ms,
         "ax_payload_bytes": total_payload_bytes,
-        "driver_round_trips": effective_round_trips,
+        "driver_round_trips": total_driver_calls,
+        "observation_round_trips": total_round_trips,
+        "failure_penalty_round_trips": failure_penalty_round_trips,
         "provider_calls": total_provider_calls,
         "score_breakdown": {
             "reliability": round(score_reliability, 2),
@@ -1051,6 +1073,8 @@ def main() -> int:
     print(f"METRIC dense_parse_ms={summary['dense_parse_ms']}")
     print(f"METRIC ax_payload_bytes={summary['ax_payload_bytes']}")
     print(f"METRIC driver_round_trips={summary['driver_round_trips']}")
+    print(f"METRIC observation_round_trips={summary['observation_round_trips']}")
+    print(f"METRIC failure_penalty_round_trips={summary['failure_penalty_round_trips']}")
     print(f"METRIC provider_calls={summary['provider_calls']}")
     for k, v in sorted(summary["scenario_results"].items()):
         print(f"SCENARIO {k}={'PASS' if v else 'FAIL'}")
