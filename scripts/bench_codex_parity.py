@@ -306,7 +306,14 @@ def run_benchmark() -> dict[str, Any]:
     total_payload_bytes = 0
     total_round_trips = 0
     total_driver_calls = 0
+    total_text_view_bytes = 0
+    total_full_response_bytes = 0
     total_provider_calls = 0
+
+    def _record_payload(resp: dict[str, Any]) -> None:
+        nonlocal total_text_view_bytes, total_full_response_bytes
+        total_text_view_bytes += len(resp["content"][0]["text"].encode("utf-8"))
+        total_full_response_bytes += len(json.dumps(resp, separators=(",", ":")).encode("utf-8"))
 
     class _CountingDriver:
         def __init__(self, inner):
@@ -428,7 +435,7 @@ def run_benchmark() -> dict[str, Any]:
         )
         try:
             obs_res = srv.handle_observe({"pid": 4242, "window_id": 501, "discover_windows": False})
-            total_payload_bytes += len(obs_res["content"][0]["text"].encode("utf-8"))
+            _record_payload(obs_res)
             t0 = time.perf_counter()
             step_res = srv.handle_step({
                 "pid": 4242,
@@ -437,7 +444,7 @@ def run_benchmark() -> dict[str, Any]:
                 "expected_postcondition": {"static_text_equals": "Applied"},
             })
             step_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-            total_payload_bytes += len(step_res["content"][0]["text"].encode("utf-8"))
+            _record_payload(step_res)
             total_round_trips += drv.reads
             total_provider_calls += srv.accounting.calls_used
             sc = step_res["structuredContent"]
@@ -707,7 +714,7 @@ def run_benchmark() -> dict[str, Any]:
             })
             elapsed = (time.perf_counter() - t0) * 1000.0
             step_latencies_ms.append(elapsed / 5.0)
-            total_payload_bytes += len(res["content"][0]["text"].encode("utf-8"))
+            _record_payload(res)
             total_round_trips += drv.obs_n
             total_provider_calls += srv.accounting.calls_used
             sc = res["structuredContent"]
@@ -835,6 +842,16 @@ def run_benchmark() -> dict[str, Any]:
                             "refusal": {"code": "stale_snapshot", "reason": "dom mutated"},
                         },
                     }
+                expected_ref = f"ref_{2 + self.ref_offset}"
+                if args.get("ref") != expected_ref:
+                    return {
+                        "isError": True,
+                        "content": [{"type": "text", "text": f"browser_click refused: wrong_ref (got {args.get('ref')}, expected {expected_ref})"}],
+                        "structuredContent": {
+                            "effect": "refused",
+                            "refusal": {"code": "wrong_ref", "reason": f"expected {expected_ref}"},
+                        },
+                    }
                 self.status_text = f"Filtered:{self.filter_val or 'all'}:{self.click_n}"
                 return {"content": [{"type": "text", "text": "clicked"}], "structuredContent": {"effect": "confirmed"}}
             return {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"effect": "confirmed"}}
@@ -857,7 +874,7 @@ def run_benchmark() -> dict[str, Any]:
                 "expected_postcondition": {"static_text_contains": "Filtered:all"},
             })
             step_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-            total_payload_bytes += len(bres["content"][0]["text"].encode("utf-8"))
+            _record_payload(bres)
             bsc = bres["structuredContent"]
             bdiff = bsc.get("state_diff") if isinstance(bsc.get("state_diff"), dict) else {}
             scenario_results["browser_stale_ref_recovery"] = bool(
@@ -888,7 +905,7 @@ def run_benchmark() -> dict[str, Any]:
                     "steps": batch_steps,
                 })
                 step_latencies_ms.append(((time.perf_counter() - t0) * 1000.0) / 4.0)
-                total_payload_bytes += len(bb_res["content"][0]["text"].encode("utf-8"))
+                _record_payload(bb_res)
                 bb_sc = bb_res["structuredContent"]
                 batch_reads = drv.obs_n - reads_before_batch
                 scenario_results["browser_batch_chaining"] = bool(
@@ -903,7 +920,7 @@ def run_benchmark() -> dict[str, Any]:
                     t0 = time.perf_counter()
                     r = srv.handle_browser_step({"target_id": "isolated", "tab_id": "tab-1", **bs})
                     fb_times.append((time.perf_counter() - t0) * 1000.0)
-                    total_payload_bytes += len(r["content"][0]["text"].encode("utf-8"))
+                    _record_payload(r)
                 step_latencies_ms.append(statistics.median(fb_times))
                 scenario_results["browser_batch_chaining"] = False
 
@@ -915,11 +932,13 @@ def run_benchmark() -> dict[str, Any]:
     # --- 8. Real Stdio Subprocess DriverClient Throughput + Timeout/Hang Recovery ---
     with tempfile.TemporaryDirectory() as td:
         drv_script = os.path.join(td, "fake-stdio-driver")
+        stdio_calls_path = os.path.join(td, "stdio_calls.count")
         with open(drv_script, "w", encoding="utf-8") as fh:
-            fh.write(textwrap.dedent("""\
+            fh.write(textwrap.dedent(f"""\
                 #!/usr/bin/env python3
                 import json, sys, time
                 reads = 0
+                total_calls = 0
                 val = 0
                 for line in sys.stdin:
                     msg = json.loads(line)
@@ -927,40 +946,43 @@ def run_benchmark() -> dict[str, Any]:
                         continue
                     method = msg.get("method")
                     if method == "initialize":
-                        res = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fake-stdio"}}
+                        res = {{"protocolVersion": "2025-06-18", "capabilities": {{}}, "serverInfo": {{"name": "fake-stdio"}}}}
                     elif method == "tools/call":
-                        p = msg.get("params", {})
+                        total_calls += 1
+                        with open({stdio_calls_path!r}, "w", encoding="utf-8") as cf:
+                            cf.write(str(total_calls))
+                        p = msg.get("params", {{}})
                         name = p.get("name")
-                        args = p.get("arguments", {})
+                        args = p.get("arguments", {{}})
                         if name == "get_window_state":
                             if args.get("query") == "__HANG__":
-                                sys.stdout.write('{"jsonrpc":"2.0","id":' + str(msg["id"]) + ',"partial":')
+                                sys.stdout.write('{{"jsonrpc":"2.0","id":' + str(msg["id"]) + ',"partial":')
                                 sys.stdout.flush()
                                 time.sleep(5.0)
                                 continue
                             reads += 1
-                            snap = f"s00009{reads:03x}"
-                            md = f'- [0] AXWindow "StdioApp"\\n  - [1] AXStaticText = "V={val}"\\n  - [2] AXButton "Inc" [actions=[press]]'
-                            res = {
-                                "content": [{"type": "text", "text": md}],
-                                "structuredContent": {
+                            snap = f"s00009{{reads:03x}}"
+                            md = f'- [0] AXWindow "StdioApp"\\n  - [1] AXStaticText = "V={{val}}"\\n  - [2] AXButton "Inc" [actions=[press]]'
+                            res = {{
+                                "content": [{{"type": "text", "text": md}}],
+                                "structuredContent": {{
                                     "pid": 91, "window_id": 92, "snapshot_id": snap, "ui_tree_revision": reads,
                                     "elements_complete": True, "truncated": False, "tree_markdown": md,
                                     "elements": [
-                                        {"element_index": 0, "role": "AXWindow", "label": "StdioApp"},
-                                        {"element_index": 1, "role": "AXStaticText", "label": f"V={val}", "value": f"V={val}", "parent_index": 0},
-                                        {"element_index": 2, "role": "AXButton", "label": "Inc", "enabled": True, "parent_index": 0, "actions": ["AXPress"]},
+                                        {{"element_index": 0, "role": "AXWindow", "label": "StdioApp"}},
+                                        {{"element_index": 1, "role": "AXStaticText", "label": f"V={{val}}", "value": f"V={{val}}", "parent_index": 0}},
+                                        {{"element_index": 2, "role": "AXButton", "label": "Inc", "enabled": True, "parent_index": 0, "actions": ["AXPress"]}},
                                     ],
-                                },
-                            }
+                                }},
+                            }}
                         elif name == "click":
                             val += 1
-                            res = {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"effect": "confirmed"}}
+                            res = {{"content": [{{"type": "text", "text": "ok"}}], "structuredContent": {{"effect": "confirmed"}}}}
                         else:
-                            res = {"content": [{"type": "text", "text": "ok"}], "structuredContent": {}}
+                            res = {{"content": [{{"type": "text", "text": "ok"}}], "structuredContent": {{}}}}
                     else:
-                        res = {}
-                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\\n")
+                        res = {{}}
+                    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": res}}) + "\\n")
                     sys.stdout.flush()
             """))
         os.chmod(drv_script, os.stat(drv_script).st_mode | stat.S_IEXEC)
@@ -1012,6 +1034,9 @@ def run_benchmark() -> dict[str, Any]:
             )
         finally:
             srv.close()
+            if os.path.exists(stdio_calls_path):
+                with open(stdio_calls_path, encoding="utf-8") as cf:
+                    total_driver_calls += int(cf.read().strip() or "0")
 
     passed_count = sum(1 for v in scenario_results.values() if v)
     total_scenarios = len(scenario_results)
@@ -1020,17 +1045,17 @@ def run_benchmark() -> dict[str, Any]:
     settle_median_ms = round(statistics.median(settle_times_ms), 3)
     stdio_median_ms = round(statistics.median(stdio_times), 3)
 
-    # Measure actual driver calls separately from synthetic failure penalty
+    # Count all driver calls across all scenarios (including stdio) and keep failure penalty separate
     failed_scenarios = total_scenarios - passed_count
     failure_penalty_round_trips = failed_scenarios * 2
-    scored_round_trips = total_round_trips + failure_penalty_round_trips
+    scored_round_trips = total_driver_calls + failure_penalty_round_trips
 
     # Composite score (0..1000, higher is better)
     score_reliability = 400.0 * (parity_pass_rate / 100.0)
     score_latency = 220.0 / (1.0 + (0.5 * median_step_ms + 0.5 * settle_median_ms) / 25.0)
     score_parse = 140.0 / (1.0 + dense_parse_ms / 15.0)
-    score_payload = 140.0 / (1.0 + total_payload_bytes / 20000.0)
-    score_roundtrips = 100.0 * min(1.0, 26.0 / max(1, scored_round_trips))
+    score_payload = 140.0 / (1.0 + total_text_view_bytes / 20000.0)
+    score_roundtrips = 100.0 * min(1.0, 90.0 / max(1, scored_round_trips))
     composite_score = round(
         score_reliability + score_latency + score_parse + score_payload + score_roundtrips,
         2,
@@ -1046,10 +1071,12 @@ def run_benchmark() -> dict[str, Any]:
         "settle_step_ms": settle_median_ms,
         "stdio_step_ms": stdio_median_ms,
         "dense_parse_ms": dense_parse_ms,
-        "ax_payload_bytes": total_payload_bytes,
-        "driver_round_trips": total_driver_calls,
+        "text_view_bytes": total_text_view_bytes,
+        "full_response_bytes": total_full_response_bytes,
+        "total_driver_calls": total_driver_calls,
         "observation_round_trips": total_round_trips,
         "failure_penalty_round_trips": failure_penalty_round_trips,
+        "scored_round_trips": scored_round_trips,
         "provider_calls": total_provider_calls,
         "score_breakdown": {
             "reliability": round(score_reliability, 2),
@@ -1071,10 +1098,12 @@ def main() -> int:
     print(f"METRIC settle_step_ms={summary['settle_step_ms']}")
     print(f"METRIC stdio_step_ms={summary['stdio_step_ms']}")
     print(f"METRIC dense_parse_ms={summary['dense_parse_ms']}")
-    print(f"METRIC ax_payload_bytes={summary['ax_payload_bytes']}")
-    print(f"METRIC driver_round_trips={summary['driver_round_trips']}")
+    print(f"METRIC text_view_bytes={summary['text_view_bytes']}")
+    print(f"METRIC full_response_bytes={summary['full_response_bytes']}")
+    print(f"METRIC total_driver_calls={summary['total_driver_calls']}")
     print(f"METRIC observation_round_trips={summary['observation_round_trips']}")
     print(f"METRIC failure_penalty_round_trips={summary['failure_penalty_round_trips']}")
+    print(f"METRIC scored_round_trips={summary['scored_round_trips']}")
     print(f"METRIC provider_calls={summary['provider_calls']}")
     for k, v in sorted(summary["scenario_results"].items()):
         print(f"SCENARIO {k}={'PASS' if v else 'FAIL'}")
