@@ -32,7 +32,30 @@ import urllib.request
 import uuid
 import weakref
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Mapping
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+try:
+    from reflex_fastpath import (
+        DEFAULT_BREAKER as _REFLEX_BREAKER,
+        breaker_outcome_for_step as _reflex_breaker_outcome,
+        log_reflex_telemetry as _reflex_log_telemetry,
+        log_sanitized_dpo_escalation as _reflex_log_dpo,
+        reflex_tier0_block as _reflex_tier0_block,
+        resolve_surface as _reflex_resolve_surface,
+        try_reflex_fastpath as _try_reflex_fastpath,
+    )
+except ImportError:
+    _try_reflex_fastpath = None
+    _reflex_log_dpo = None
+    _reflex_log_telemetry = None
+    _reflex_tier0_block = None
+    _reflex_resolve_surface = None
+    _reflex_breaker_outcome = None
+    _REFLEX_BREAKER = None
 
 SERVER_INFO = {"name": "agy-cua-jev", "version": "0.4.0"}
 DEFAULT_PROTOCOL = "2025-06-18"
@@ -749,9 +772,115 @@ def evaluate_jev_choice(
     route: JevRoute,
     accounting: SessionAccounting,
     http_post: Callable[[urllib.request.Request, float], tuple[int, str]] = _default_urlopen,
+    reflex_http_post: Callable[[urllib.request.Request, float], tuple[int, str]] | None = None,
+    reflex_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Call Jev once (zero retries) and validate model, complete probabilities, and unique argmax."""
+    """Try Reflex local fast-path first (opt-in), then call Jev once (zero retries) on escalation/fallback.
+
+    When Reflex is enabled the decision carries a `reflex` telemetry block and, if
+    AGY_CUA_REFLEX_TELEMETRY_LOG is set, one sanitized 0600 `reflex.telemetry.v1` row.
+    """
+    sink: dict[str, Any] = {}
     started = time.perf_counter()
+    result = _evaluate_jev_choice_impl(
+        validated,
+        route,
+        accounting,
+        http_post,
+        reflex_http_post=reflex_http_post,
+        reflex_env=reflex_env,
+        _reflex_sink=sink,
+    )
+    reflex_res = sink.get("res")
+    if reflex_res is None or _reflex_tier0_block is None:
+        return result
+    if reflex_res.get("reason") in ("reflex_not_enabled", "reflex_disabled"):
+        return result
+    wall_ms = round((time.perf_counter() - started) * 1000, 2)
+    block = _reflex_tier0_block(reflex_res, result, wall_ms=wall_ms)
+    result["reflex"] = block
+    env = reflex_env if reflex_env is not None else os.environ
+    tele_path = (env.get("AGY_CUA_REFLEX_TELEMETRY_LOG") or "").strip()
+    if tele_path and _reflex_log_telemetry is not None:
+        try:
+            _reflex_log_telemetry(tele_path, block, surface=_reflex_resolve_surface(validated))
+        except OSError:
+            pass
+    return result
+
+
+def _evaluate_jev_choice_impl(
+    validated: Mapping[str, Any],
+    route: JevRoute,
+    accounting: SessionAccounting,
+    http_post: Callable[[urllib.request.Request, float], tuple[int, str]] = _default_urlopen,
+    reflex_http_post: Callable[[urllib.request.Request, float], tuple[int, str]] | None = None,
+    reflex_env: Mapping[str, str] | None = None,
+    _reflex_sink: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+
+    def _reflex_decision_result(
+        kind: str,
+        selected_id: str,
+        reflex_res: Mapping[str, Any],
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "schema": "agy_cua.jev_decision_v1",
+            "kind": kind,
+            "reason": reflex_res.get("reason") if kind != "selected" else None,
+            "pid": validated["pid"],
+            "window_id": validated["window_id"],
+            "snapshot_id": validated["snapshot_id"],
+            "selected_id": selected_id,
+            "requested_model": str(reflex_res.get("requested_model") or "reflex-modernbert-149m"),
+            "returned_model": str(reflex_res.get("returned_model") or "reflex-modernbert-149m-sme2"),
+            "sdk_identity": CLIENT_IDENTITY,
+            "route": "reflex-local",
+            "confidence": reflex_res.get("confidence"),
+            "probabilities": dict(reflex_res.get("probabilities") or {}),
+            "provider_ms": float(reflex_res.get("provider_ms") or 0.0),
+            "accounting": accounting.to_dict(),
+        }
+        if note:
+            out["note"] = note
+        return out
+
+    reflex_escalation: dict[str, Any] | None = None
+    if _try_reflex_fastpath is not None and not accounting.halted:
+        reflex_kwargs: dict[str, Any] = {"env": reflex_env}
+        if reflex_http_post is not None:
+            reflex_kwargs["http_post"] = reflex_http_post
+        reflex_res = _try_reflex_fastpath(validated, **reflex_kwargs)
+        if _reflex_sink is not None:
+            _reflex_sink["res"] = reflex_res
+        reflex_outcome = reflex_res.get("outcome")
+        if reflex_outcome == "selected":
+            return _reflex_decision_result("selected", str(reflex_res["selected_id"]), reflex_res)
+        if reflex_outcome == "gate0_blocked":
+            return _reflex_decision_result(
+                "abstain",
+                "abstain",
+                reflex_res,
+                note=f"Reflex Gate-0 blocked ({reflex_res.get('category','gate0')}): {reflex_res.get('reason','')}",
+            )
+        if reflex_outcome == "toc_mismatch":
+            return _reflex_decision_result(
+                "reobserve",
+                "reobserve",
+                reflex_res,
+                note=f"Reflex Time-of-Check mismatch: {reflex_res.get('reason','')}",
+            )
+        if reflex_outcome == "abstain_airgapped":
+            return _reflex_decision_result(
+                "abstain",
+                "abstain",
+                reflex_res,
+                note=f"Reflex air-gapped abstain (escalation_mode=off): {reflex_res.get('reason','')}",
+            )
+        if reflex_outcome == "escalate":
+            reflex_escalation = reflex_res
 
     def error_result(reason: str, note: str | None = None) -> dict[str, Any]:
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -981,6 +1110,24 @@ def evaluate_jev_choice(
 
     kind = "reobserve" if choice == "reobserve" else "abstain" if choice == "abstain" else "selected"
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    if reflex_escalation and reflex_escalation.get("dpo_log") and _reflex_log_dpo is not None:
+        try:
+            _reflex_log_dpo(
+                reflex_escalation["dpo_log"],
+                surface=str(reflex_escalation.get("surface") or "macos_ax"),
+                goal=str(validated["goal"]),
+                snapshot_id=str(validated["snapshot_id"]),
+                toc_hash=str(reflex_escalation.get("toc_hash") or ""),
+                candidates=reflex_escalation.get("exec_cands") or [],
+                local_model=str(reflex_escalation.get("returned_model") or "reflex-local"),
+                local_top1_idx=reflex_escalation.get("local_top1_idx"),
+                local_confidence=reflex_escalation.get("local_confidence"),
+                escalation_reason=str(reflex_escalation.get("reason") or "conformal_escalation"),
+                teacher_model=returned_model,
+                teacher_chosen_id=choice if kind == "selected" else None,
+            )
+        except OSError:
+            pass
     return {
         "schema": "agy_cua.jev_decision_v1",
         "kind": kind,
@@ -6616,6 +6763,12 @@ class JevMcpServer:
     def _record_trace(self, entry: Mapping[str, Any]) -> None:
         if entry.get("schema") != "agy_cua.jev_batch_v1":
             self.accounting.history_log.append(dict(entry))
+        if _reflex_breaker_outcome is not None and _REFLEX_BREAKER is not None:
+            schema = str(entry.get("schema") or "")
+            if schema.endswith("step_v1"):
+                outcome = _reflex_breaker_outcome(entry)
+                if outcome is not None:
+                    _REFLEX_BREAKER.record(outcome)
         trace_path = self.env.get("AGY_CUA_JEV_TRACE_FILE")
         if trace_path:
             try:
@@ -7727,6 +7880,7 @@ class JevMcpServer:
                     "sdk_identity": CLIENT_IDENTITY,
                     "confidence": decision.get("confidence"),
                     "probabilities": decision.get("probabilities"),
+                    **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
                     "reranked": reranked,
                     "auto_drilled": auto_drilled,
                     "verified": False,
@@ -7776,6 +7930,7 @@ class JevMcpServer:
                     "returned_model": decision.get("returned_model"),
                     "confidence": decision.get("confidence"),
                     "probabilities": decision.get("probabilities"),
+                    **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
                     "reranked": reranked,
                     "auto_drilled": auto_drilled,
                     "verified": False,
@@ -7839,6 +7994,7 @@ class JevMcpServer:
                     "returned_model": decision.get("returned_model"),
                     "confidence": decision.get("confidence"),
                     "probabilities": decision.get("probabilities"),
+                    **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
                     "reranked": reranked,
                     "auto_drilled": auto_drilled,
                     "verified": False,
@@ -7960,6 +8116,7 @@ class JevMcpServer:
                                 "returned_model": decision.get("returned_model"),
                                 "confidence": decision.get("confidence"),
                                 "probabilities": decision.get("probabilities"),
+                                **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
                                 "reranked": reranked,
                                 "auto_drilled": auto_drilled,
                                 "verified": False,
@@ -8033,6 +8190,7 @@ class JevMcpServer:
                         "returned_model": decision.get("returned_model"),
                         "confidence": decision.get("confidence"),
                         "probabilities": decision.get("probabilities"),
+                        **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
                         "reranked": reranked,
                         "auto_drilled": auto_drilled,
                         "verified": False,
@@ -8379,6 +8537,7 @@ class JevMcpServer:
                     "returned_model": decision.get("returned_model"),
                     "confidence": decision.get("confidence"),
                     "probabilities": decision.get("probabilities"),
+                    **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
                     "reranked": reranked,
                     "auto_drilled": auto_drilled,
                     "verified": False,
@@ -8524,6 +8683,7 @@ class JevMcpServer:
                 "route": decision.get("route"),
                 "confidence": decision.get("confidence"),
                 "probabilities": decision.get("probabilities"),
+                **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
                 "timings_ms": {
                     "observe_ms": obs_ms,
                     "provider_ms": provider_ms,
@@ -9666,7 +9826,7 @@ class JevMcpServer:
                 )
             self._check_cancelled()
             route = resolve_route(self.env, self.keychain_reader)
-            decision = evaluate_jev_choice(select_req, route, self.accounting, self.http_post)
+            decision = evaluate_jev_choice({**select_req, "surface": "browser_dom"}, route, self.accounting, self.http_post)
             self._check_cancelled()
             provider_ms = decision.get("provider_ms", 0.0)
             if (
@@ -9716,7 +9876,7 @@ class JevMcpServer:
                 except ValueError:
                     rerank_req = None
                 if rerank_req is not None:
-                    rerank_dec = evaluate_jev_choice(rerank_req, route, self.accounting, self.http_post)
+                    rerank_dec = evaluate_jev_choice({**rerank_req, "surface": "browser_dom"}, route, self.accounting, self.http_post)
                     provider_ms = round(float(provider_ms) + float(rerank_dec.get("provider_ms", 0.0)), 2)
                     decision = rerank_dec
                     reranked = True
@@ -9996,6 +10156,7 @@ class JevMcpServer:
                 "returned_model": decision.get("returned_model"),
                 "confidence": decision.get("confidence"),
                 "probabilities": decision.get("probabilities"),
+                **({"reflex": decision["reflex"]} if decision.get("reflex") else {}),
                 "timings_ms": {
                     "observe_ms": obs_ms,
                     "provider_ms": provider_ms,

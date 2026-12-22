@@ -1,0 +1,39 @@
+{
+  "schema": "reflex.splitscreen.v1",
+  "provenance": {
+    "scenario": "macos_mail_invoice_triage",
+    "arm_A_cloud": "modeled 5000 ms + $0.024/decision",
+    "arm_B_scorer": "reflex-reference-lexical (NOT the model)",
+    "tau": 0.95,
+    "arm_B_local_ms": "measured",
+    "breaker": "active"
+  },
+  "arms": {
+    "A": {
+      "decisions": 8,
+      "ms": 40000.0,
+      "usd": 0.192,
+      "local": 0,
+      "escalated": 8,
+      "gate0_blocked": 0,
+      "toc_reobserve": 0,
+      "unguarded_hazards": 2,
+      "ms_per_decision": 5000.0,
+      "local_pct": 0.0
+    },
+    "B": {
+      "decisions": 9,
+      "ms": 5046.34,
+      "usd": 0.024,
+      "local": 5,
+      "escalated": 1,
+      "gate0_blocked": 2,
+      "toc_reobserve": 1,
+      "unguarded_hazards": 0,
+      "ms_per_decision": 560.7,
+      "local_pct": 55.6
+    },
+    "speedup_x": 7.93,
+    "cost_cut_pct": 87.5
+  }
+}

@@ -115,6 +115,15 @@ inside a throwaway workspace. It passes only if the display matches the expected
 product, Calculator was never frontmost, Jev (`jev-1.13.0`) selected the actions, and
 the agent used only the `agy-cua` / `agy-cua-jev` servers.
 
+## Optional: local Reflex Tier-0 fast path
+
+Set `AGY_CUA_REFLEX=1` on the `agy-cua-jev` server and run a local scorer on
+`127.0.0.1:44891`. Confident, safe steps then run locally with zero cloud calls;
+uncertain or novel steps go to Jev as usual, and send/spend/auth/delete steps
+are refused outright. Off by default. See
+[`docs/reflex-tier0.md`](docs/reflex-tier0.md) for the `reflex.candidates.v1`
+contract, the circuit breaker, and the side-by-side proof harness.
+
 ## Privacy
 
 Proof runs record the frontmost app name and cursor position every 0.5 s, and

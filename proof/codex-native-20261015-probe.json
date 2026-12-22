@@ -3,7 +3,7 @@
   "run_status": "blocked_before_benchmark",
   "issue": 12,
   "repo": "saariuslystoned/agy-cua",
-  "worktree": "/Users/bobbybones/Developer/side-quests/agy-cua-worktrees/issue-12-codex-cu",
+  "worktree": "~/Developer/side-quests/agy-cua-worktrees/issue-12-codex-cu",
   "branch": "codex/issue-12-codex-cu",
   "base_sha": "154edf54e6223b4c61543d78206247535b3e2b89",
   "pr11_state_at_freeze": "OPEN",
@@ -544,8 +544,8 @@
     ],
     "source_sha256": "cab5753af003a01ba2051cc3f6074a3d4ced30101ac8c13971a5b7d549441483",
     "binary_sha256": "1b5972f1a1e1400527a66286341a8bfe0f56a57aec0438680e3a63fd913eb768",
-    "binary_path": "/Users/bobbybones/Developer/side-quests/agy-cua-worktrees/issue-12-codex-cu/runs/.cache/bench_fixture",
-    "driver_path": "/Users/bobbybones/.local/bin/cua-driver",
+    "binary_path": "~/Developer/side-quests/agy-cua-worktrees/issue-12-codex-cu/runs/.cache/bench_fixture",
+    "driver_path": "~/.local/bin/cua-driver",
     "python": "3.14.7"
   },
   "probe": {

@@ -88,7 +88,7 @@
   },
   "blocker": "original_unbundled_fixture_not_addressable_by_native_plugin",
   "repo": "saariuslystoned/agy-cua",
-  "worktree": "/Users/bobbybones/Developer/side-quests/agy-cua-worktrees/issue-12-codex-cu",
+  "worktree": "~/Developer/side-quests/agy-cua-worktrees/issue-12-codex-cu",
   "branch": "codex/issue-12-codex-cu",
   "human_approval": {
     "source": "Bobby reply in implementation chat",
