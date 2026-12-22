@@ -938,7 +938,6 @@ def run_benchmark() -> dict[str, Any]:
                 #!/usr/bin/env python3
                 import json, sys, time
                 reads = 0
-                total_calls = 0
                 val = 0
                 for line in sys.stdin:
                     msg = json.loads(line)
@@ -948,9 +947,8 @@ def run_benchmark() -> dict[str, Any]:
                     if method == "initialize":
                         res = {{"protocolVersion": "2025-06-18", "capabilities": {{}}, "serverInfo": {{"name": "fake-stdio"}}}}
                     elif method == "tools/call":
-                        total_calls += 1
-                        with open({stdio_calls_path!r}, "w", encoding="utf-8") as cf:
-                            cf.write(str(total_calls))
+                        with open({stdio_calls_path!r}, "a", encoding="utf-8") as cf:
+                            cf.write("1\\n")
                         p = msg.get("params", {{}})
                         name = p.get("name")
                         args = p.get("arguments", {{}})
@@ -1036,7 +1034,7 @@ def run_benchmark() -> dict[str, Any]:
             srv.close()
             if os.path.exists(stdio_calls_path):
                 with open(stdio_calls_path, encoding="utf-8") as cf:
-                    total_driver_calls += int(cf.read().strip() or "0")
+                    total_driver_calls += len(cf.read().splitlines())
 
     passed_count = sum(1 for v in scenario_results.values() if v)
     total_scenarios = len(scenario_results)
