@@ -45,7 +45,8 @@ doctor() {
         warn "Linux driver status unavailable or invalid"
       fi
       fail "Linux remains unqualified; reported driver status does not establish background automation readiness"
-    elif [[ "$(jq -r '.accessibility' <<<"$PERMS" 2>/dev/null)" == "true" \
+    elif [[ "$PERMS_EXIT" == "0" \
+       && "$(jq -r '.accessibility' <<<"$PERMS" 2>/dev/null)" == "true" \
        && "$(jq -r '.screen_recording' <<<"$PERMS" 2>/dev/null)" == "true" ]]; then
       ok "Accessibility and Screen Recording granted to com.trycua.driver"
     else
@@ -79,6 +80,36 @@ doctor() {
   return "$FAILED"
 }
 
+install_plugin() {
+  local stage="" src="$ROOT" status=0
+  if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    stage="$(mktemp -d)" || exit 1
+    src="$stage/agy-cua"
+    mkdir -p "$src" || { rm -rf "$stage"; exit 1; }
+    # pipefail makes a failed archive fail the pipeline. Without an explicit
+    # status check the shell would still validate and install a partial tree.
+    git -C "$ROOT" archive HEAD | tar -x -C "$src"
+    status=$?
+    if [[ "$status" -ne 0 ]]; then
+      rm -rf "$stage"
+      exit "$status"
+    fi
+  fi
+  "$AGY" plugin validate "$src"
+  status=$?
+  if [[ "$status" -ne 0 ]]; then
+    [[ -n "$stage" ]] && rm -rf "$stage"
+    exit "$status"
+  fi
+  "$AGY" plugin install "$src"
+  status=$?
+  [[ -n "$stage" ]] && rm -rf "$stage"
+  if [[ "$status" -ne 0 ]]; then
+    exit "$status"
+  fi
+  echo "Installed. Restart Antigravity (app and any running agy sessions) to load it."
+}
+
 case "${1:-}" in
   doctor) doctor ;;
   jev-key)
@@ -90,13 +121,7 @@ case "${1:-}" in
     ;;
   install)
     # Install committed files only, so local runs/ proof and .git stay out of the plugin.
-    SRC="$ROOT"
-    if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
-      SRC="$(mktemp -d)/agy-cua"; mkdir -p "$SRC"
-      git -C "$ROOT" archive HEAD | tar -x -C "$SRC"
-    fi
-    "$AGY" plugin validate "$SRC" && "$AGY" plugin install "$SRC" \
-      && echo "Installed. Restart Antigravity (app and any running agy sessions) to load it."
+    install_plugin
     ;;
   qualify) shift; exec "$ROOT/scripts/qualify-calculator.sh" "$@" ;;
   *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;

@@ -214,6 +214,17 @@ class StreamMetadataTest(unittest.TestCase):
         self.assertEqual(entry["completed_steps"][0]["selected_id"], "ax.2.all-clear")
         self.assertNotIn("PRIVATE_SENTINEL", json.dumps(result))
 
+    def test_malformed_usage_does_not_drop_a_later_result(self):
+        lines = [
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": [1]}}),
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "usage": {"total_tokens": 3}}}),
+        ]
+        result = metadata.summarize(lines)
+        self.assertEqual(result["parse_errors"], 1)
+        self.assertTrue(result["result_seen"])
+        self.assertEqual(result["final_status"], "SUCCESS")
+        self.assertEqual(result["token_usage"], {"total_tokens": 3})
+
 
 if __name__ == "__main__":
     unittest.main()
